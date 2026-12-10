@@ -14,7 +14,8 @@ related_adrs: [ADR-0003, ADR-0004, ADR-0006]
 
 ## Goal
 
-Evaluate IUMA's opt_v2 on this laptop alongside the working UC1 build.
+Build and evaluate IUMA's opt_v2 (225afb1) on this laptop, with local
+compatibility patches where needed, alongside the working UC1 build.
 Adopt it only after the existing path from a received HS cube through Capture,
 UC1 and UC2 passes end to end and all five UC1 views are available. Keep the
 working build and existing spectral mapping if the candidate is incompatible.
@@ -71,8 +72,9 @@ gitignored) and the WP3 monthly meeting minutes of 2026-11-23.
   -DKMEANS_BPP_SHARED -DCOD_MERGED`, plus `-lcublas`. The Makefile's gcc
   options (`-fopenmp`, `-march=native`) need review for Windows. The installed
   MSVC 14.44 rejects opt_v2's OpenMP array-section reduction with `/openmp`
-  in an isolated syntax test (C2059, C3031, exit 2). A compatible build or
-  supported Windows build recipe is needed from IUMA/BSC.
+  in an isolated syntax test (C2059, C3031, exit 2). The local trial can use
+  the upstream `MV_SERIAL` switch to isolate that build issue, or a portable
+  implementation of the same integer reduction.
   `build-uc1.ps1` builds today with `-DOPTIMIZE_KMEANS=1 -DPCA_PD=1`.
 - **PCA is FP32 by default** (`OPT=2`, `-DPCA_PD=0`); today SLIAFlow builds
   FP64. BSC said at the meeting that removing PCA does not lower accuracy. Its
@@ -91,25 +93,37 @@ gitignored) and the WP3 monthly meeting minutes of 2026-11-23.
 
 ### 1. Stage opt_v2
 
-- Stage the IUMA/BSC Windows-compatible candidate separately from the active
-  build. Record its commit or release ID. When staging source, check its
-  source and model files against a SHA-256 manifest tied to that commit.
-  A file that differs, is missing or is extra stops staging the candidate.
+- Stage 225afb1 separately from the active build. Before applying patches,
+  check its source and model files against a SHA-256 manifest made from
+  that commit. Reject missing, extra or changed files. Build the candidate
+  and run it explicitly from the trial directory so the current executable,
+  model, parameters and baseline remain available.
+- Keep any UC1 changes as versioned patches applied to the trial at staging.
+  Record their purpose, order and verification in `uc1_changes.md`.
 
 ### 2. Preserve the current input contract
 
 - Keep SLIAFlow's existing 109-to-93 spectral mapping and calibrated float32
-  input path. Check that the candidate accepts the mapped input and handles
-  the cases covered by patches 0001-0003. IUMA/BSC owns any UC1 changes
-  required for that compatibility.
+  input. Port the existing protections in patches 0001-0003 where still
+  needed: band and weights checks, calibrated float32 input, and Jacobi with
+  equal diagonals. Retain the independent tests for each protection.
+- Check the fixed KNN window at the input boundary with cubes shaped
+  14 × N, N × 14 and at the supported boundary. If the candidate cannot
+  process a shape safely, refuse it before Capture with the size and reason.
+  Exercise both disk and received inputs. Keep the existing band mapping.
 - Limit SLIAFlow changes to the minimum needed in staging, launch, input and
   output handling, and presentation. If that cannot preserve the complete
   flow, keep the current build in use and record the blocker.
 
 ### 3. Build on this laptop
 
-- Use the Windows binary or build recipe supported by IUMA/BSC for this GPU.
-  Record the toolchain and flags in `uc1_local_build.md`.
+- Build the candidate with nvcc and MSVC for `sm_120`, including
+  `-DPOOL_FIX`. First try the upstream `MV_SERIAL` switch for majority
+  voting. A local portable parallel reduction is allowed if needed for the
+  trial. Check that the serial and parallel versions give the same vote
+  counts and final labels from the same KNN labels and K-means assignments.
+  Record the timing and selected variant. Record the toolchain and flags in
+  `uc1_local_build.md`.
 - The candidate needs the outputs of the `intermediate` target for the
   existing views. Record the binary SLIAFlow uses and measure its wall time
   separately from Capture's total time.
@@ -125,25 +139,29 @@ gitignored) and the WP3 monthly meeting minutes of 2026-11-23.
 - If the pool cannot be reserved, or runs out during a run, the run fails with
   a visible error, and no output of that run is shown or published.
   `SLIAFlowUc1Run` treats `[POOL] FATAL` in UC1's output as a failure, as it
-  already treats `Path too long`. Both cases are tested: a `STRATUM_POOL_GB`
+  already treats `Path too long`. The three scripts also count this marker as
+  a failure even if UC1 exits 0 and writes BMPs. Both cases are tested: a `STRATUM_POOL_GB`
   larger than the GPU for the first, and one too small for the cube for the
   second.
-- Coordinate the candidate's capacity and process failure handling with
-  `SLIA-042`. Any changes to error handling inside UC1 belong to IUMA/BSC.
+- Coordinate patch numbering and capacity tests with `SLIA-042`. If its
+  CUDA error patch is already in use, forward-port it and verify the failure
+  path on opt_v2. Use a reproducible failure for the candidate and record
+  the measured limit. The current build's 2430 × 2430 case is a reference.
 
 ### 4. `kmeans.bmp`
 
-Keep `kmeans.bmp` in the output selector. Show a short caption when selected,
-with the Spanish wording “Clústeres sin clase”. The candidate must supply
-the current run's BMP or a documented cluster-label output that SLIAFlow can
-render as a BMP, preserving dimensions and orientation. If conversion uses
-`.km.bin`, test missing and truncated dumps and measure the cost of
-`STRATUM_DUMP`. If the view cannot be produced, keep the current UC1 build.
+Keep `kmeans.bmp` in the output selector with the short caption
+“Clústeres sin clase”. Restore it with a local output-only patch or convert
+the current run's `.km.bin` cluster labels outside UC1. Specify the dimensions,
+orientation and palette. If using the dump, test missing and truncated
+files and measure the cost of `STRATUM_DUMP`. If the view cannot be produced,
+keep the current UC1 build as the default.
 
 ### 5. PCA precision
 
-Record the PCA precision supplied or supported by IUMA/BSC. Compare its
-outputs on `S-N-002-04` with the current build.
+Build FP32 and FP64 trial variants and compare them on `S-N-002-04` with
+the same settings otherwise. Record the maps, independent PCA check,
+runtime and VRAM for both. Record the owner's choice before any promotion.
 
 ### 6. Outputs compared and the baseline recorded
 
@@ -187,18 +205,24 @@ the build, the outputs or the times.
 - The `GPU_AMD_APU` and `CPU_optimization` branches.
 - `SLIA-042`'s error exit and size limit.
 - Any change to IUMA's Acquisition App or to UC2.
-- Changes to UC1 algorithm source, model or algorithm settings by SLIAFlow.
+- Model changes, retraining and algorithm redesign. Local patches are
+  limited to the compatibility, failure handling and output work above.
 
 ## Files allowed
 
 Proposed; confirmed at specification.
 
 - `scripts/development/build-uc1.ps1`
+- `scripts/development/uc1-patches/0001-*.patch`, `0002-*.patch`,
+  `0003-*.patch`, plus candidate-specific patch files for the changes above.
+  List the exact files and order at specification.
 - `scripts/development/check-uc1.py`
 - `scripts/development/check-captures.py`
 - `scripts/development/measure-uc1.py`
 - `extensions/SLIAFlow/SLIAFlow/SLIAFlowLib/SLIAFlowUc1Run.py`
 - `extensions/SLIAFlow/SLIAFlow/SLIAFlowLib/SLIAFlowWidget.py` (K-means caption)
+- `extensions/SLIAFlow/SLIAFlow/SLIAFlowLib/SLIAFlowLogic.py` (only if needed
+  to check the candidate's supported shape before Capture)
 - `extensions/SLIAFlow/SLIAFlow/SLIAFlowLib/SLIAFlowTest.py`
 - `scripts/development/uc1-patches/` candidate source and model hash manifest (new, if staging source)
 - `extensions/SLIAFlow/README.md`
@@ -223,9 +247,9 @@ To be written at specification.
 
 To be written at specification. At least:
 
-1. The supported Windows candidate is verified and staged separately.
-   When staging source, `build-uc1.ps1` refuses a copy that differs from the
-   candidate's manifest.
+1. The 225afb1 source and model match the manifest. The local patches apply
+   and the Windows candidate is built and launched separately. The current
+   build is still available.
 2. UC1 runs on this laptop, with Slicer open, with the chosen
    `STRATUM_POOL_GB` on the largest of the 16 captures. The runner and the
    three scripts use the same value.
@@ -241,6 +265,11 @@ To be written at specification. At least:
 7. The built application shows the whole flow from a cube received on 18946,
    using the existing spectral mapping. If the candidate fails acceptance,
    the working build remains in use.
+8. The band, weights, short float32 input and equal-diagonal tests pass on
+   the candidate. Narrow cube tests show a valid result or a specific refusal
+   before Capture from disk and from the app.
+9. The FP32 and FP64 trials and the majority-voting variant used in the
+   final candidate have documented output and performance comparisons.
 
 ## Test plan
 
@@ -248,24 +277,28 @@ To be written at specification. Proposed:
 
 | Acceptance criterion | Verified by | Type |
 | --- | --- | --- |
-| 1 | Stage the supported candidate and check the existing build remains available; test a changed source file if staging source | scripted |
+| 1 | Stage and build 225afb1 plus the local patches; test a changed source file and check the existing build remains available | scripted |
 | 2 | `measure-uc1.py` on the largest capture with Slicer open; a test that the pool size has one source | scripted, automated |
-| 3 | `SLIAFlowTest` tests on `[POOL] FATAL` output; `measure-uc1.py` with a pool too large and too small | automated, scripted |
+| 3 | Runner and script tests on `[POOL] FATAL`, including exit 0 with BMPs; `measure-uc1.py` with a pool too large and too small | automated, scripted |
 | 4 | `check-uc1.py`, five runs per version, and the owner's approval | scripted, manual |
 | 5 | `check-captures.py` | scripted |
 | 6 | `SLIAFlowTest` checks the five outputs and the K-means caption; test conversion failures if applicable | automated |
 | 7 | Manual step 1 | manual |
+| 8 | `check-uc1.py` patch checks and narrow-cube tests on both input paths | scripted, automated |
+| 9 | Side-by-side trial measurements and output checks | scripted |
 
 ## Manual verification
 
-To be written at specification: the built application, the stand-in sending
-`S-N-002-04` on 18946, Capture, and the five views
-with UC2's map.
+1. In the built application, select the trial UC1 and receive
+   `S-N-002-04` from the stand-in on 18946. Run Capture and check the five
+   views, the K-means caption and UC2's map. Switch back to the working build,
+   repeat Capture and confirm that it still presents the expected results.
 
 ## Risks
 
-- An incompatible candidate may require a new release from IUMA/BSC.
-  Stage it separately so the working flow remains available during evaluation.
+- The candidate may need additional upstream work if the local changes
+  cannot preserve the complete flow. Keep the trial available separately
+  and record any unmet acceptance criteria.
 - `STRATUM_POOL_GB` too small fails a run that would fit; too large fails on
   this laptop. It is measured, not guessed.
 - BSC may release another UC1 version before the end of January. The port

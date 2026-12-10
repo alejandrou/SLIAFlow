@@ -114,7 +114,9 @@ What exists and what was checked:
   listens.
 - Disconnect in the Connections panel stays, and it also stops the retries.
   After the operator disconnects, it does not connect again until Connect is
-  pressed or SLIAFlow is reopened.
+  pressed or the application is relaunched. Switching modules, Reload and
+  closing or opening a scene preserve the explicit Disconnect for the
+  current application session.
 - The host and ports can be corrected on site while the panel is retrying,
   either by editing them while it retries or after Disconnect, as chosen at
   specification. Reconnecting to the corrected host creates no duplicate
@@ -122,7 +124,9 @@ What exists and what was checked:
 - In the built application, started with a host nothing answers on,
   Disconnect, Reload and scene close are each timed. If stopping the retries
   takes `SLIA-035`'s 1.0 to 2.1 s per connector, the panel says it is
-  stopping and the window keeps responding.
+  stopping and the window keeps responding. Set the response-time limit at
+  specification. While shutdown is pending, verify that an independent UI
+  action, such as opening Help, responds within that limit.
 - Check at specification why `SLIA-035` made Connect manual, and that
   connecting on open breaks none of its acceptance criteria (scene close,
   Reload, application quit, connectors kept listed across modules, a connector
@@ -151,7 +155,10 @@ Expected behaviour in each case:
 | App's LiveView starts while a camera is live | Camera stays | Kept | Offers to switch to LiveView; does not switch by itself |
 | App connected, but no valid frame arrives (stopped, or refused as today) | Last frame stays, marked stale as `SLIA-037` does; resumes on its own when frames return | Kept | Says why; offers a camera, does not start one |
 | Operator presses Stop | Stops; nothing starts again until a source is chosen or Start is pressed | Untouched | Says it was stopped |
-| Operator presses Disconnect | App LiveView stops (a camera that is live goes on) | Stopped, with retries; not restarted until Connect or reopen | Says it is disconnected |
+| Operator returns to the module, reloads it, or opens a new scene after Stop or Disconnect | A view stopped explicitly stays stopped until the operator chooses a source or presses Start | An explicit Disconnect remains in effect | Shows the applicable stopped or disconnected state |
+| Operator presses Disconnect | App LiveView stops (a camera that is live goes on) | Connectors and retries stop until Connect or application relaunch | Says it is disconnected |
+| Operator presses Disconnect during Capture | The run keeps its frozen frame and cube; any live-view change waits until it finishes | Stop the connectors and retries once the run finishes | Says Disconnect is pending while Capture runs |
+| A local camera is unplugged and returns | While absent, stop its view. When it returns, list it; opening it again requires an explicit selection or Start | Untouched | Names the lost camera and makes its return visible in the list |
 | Source lost during Capture | The frozen frame and the cube of that run stay the ones captured; Capture ends normally | Unchanged until Capture ends | The loss is shown when Capture ends, and any change of source happens then |
 
 - A Capture running is never interrupted.
@@ -162,9 +169,10 @@ Expected behaviour in each case:
   OpenCV. Choosing one says that camera support must be installed, and shows
   the install button.
 - Check at specification whether the built application can ship OpenCV, so
-  that nothing has to be installed on site. Whatever is chosen is verified on
-  a clean Slicer profile of the built application, with no download during
-  the test.
+  that nothing has to be installed on site. Verify on a clean installation
+  with a clean Slicer profile and the network unavailable. If camera support
+  is prepared separately, document the offline installation steps and test
+  them from that same clean starting point.
 
 ### 6. Documents
 
@@ -239,18 +247,22 @@ To be written at specification. At least:
 5. After Stop, nothing starts again by itself; the connections are untouched.
 6. After Disconnect, nothing connects again by itself; a live camera goes on.
 7. Each case in requirement 4's table behaves as stated, including a source
-   lost during Capture.
+   lost during Capture, Disconnect during Capture and the return of a
+   previously unplugged camera.
 8. With two cameras connected, including two of the same model after unplug,
    port swap and reopen, each entry opens its own device.
 9. A camera held by another program, or one that sends no frame, is reported
    by name without hanging the panel.
 10. Started with a host nothing answers on, the built application stops the
-    retries on Disconnect, Reload and scene close within the measured time,
-    and the host can be corrected and reconnected with no duplicate
-    connector.
+    retries on Disconnect, Reload and scene close, meets the UI response
+    limit in requirement 3, and permits reconnecting to a corrected host
+    with no duplicate connector.
 11. `SLIA-035`'s lifecycle checks still pass (scene close, Reload, quit).
-12. On a clean profile of the built application, cameras work as requirement
-    5 decides, with no download.
+12. On a clean installation and profile, cameras work using the packaged
+    support or the documented offline preparation in requirement 5.
+13. The behaviour of LiveView, source selection and recovery is verified
+    independently of a successful UC1/UC2 run. The separate end-to-end
+    Capture check uses a cube that meets the current input contract.
 
 ## Test plan
 
@@ -260,14 +272,17 @@ To be written at specification. Proposed:
 | --- | --- | --- |
 | 1 | A test with a fake camera list | automated |
 | 2 | A test where the fake list changes; manual step with a USB camera | automated, manual |
-| 3, 4 | Tests with the stand-in on 127.0.0.1 and a fake camera list; manual step with the stand-in | automated, manual |
-| 5, 6 | Tests of Stop and of Disconnect | automated |
+| 3 | Stand-in sends its first frame during the grace period | automated, manual |
+| 4 | Single-camera startup followed by a late stand-in | automated, manual |
+| 5 | Test Stop and subsequent source selection or Start | automated |
+| 6 | Test Disconnect, camera continuity and explicit reconnect | automated |
 | 7 | One test per row of the table, with a fake source and a fake Capture | automated |
 | 8 | Manual step with two cameras | manual |
 | 9 | A test with a fake camera that fails to open or sends nothing; manual step with the webcam held by another program | automated, manual |
 | 10 | Manual step on the built application, timed | manual |
 | 11 | `SLIA-035`'s existing tests | automated |
-| 12 | Manual step on a clean profile | manual |
+| 12 | Manual step on a clean installation and profile with the network unavailable | manual |
+| 13 | Manual checks for LiveView and a separate Capture with a compatible cube | manual |
 
 ## Manual verification
 
@@ -277,6 +292,10 @@ To be written at specification, on the built application on this laptop:
 - a second USB camera plugged in and out;
 - the stand-in sending LiveView on 18944, started before and after SLIAFlow
   opens, stopped and restarted;
+- Stop and Disconnect followed by module re-entry, Reload or a new scene;
+- the timed unreachable-host checks and the offline camera setup;
+- a separate Capture with a compatible cube from the stand-in, recording
+  whether both algorithm outputs appear;
 - the same with IUMA's real app and its cameras, when they are available
   (`SLIA-037` manual step 6).
 
