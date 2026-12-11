@@ -67,6 +67,23 @@
 .PARAMETER Release
     With -Variant only: build the release binary, without the per-stage CSV
     timings and intermediate images, instead of the intermediate one.
+
+.PARAMETER Candidate
+    Build a candidate UC1 delivery instead of the working one (SLIA-044). The
+    only candidate is `opt_v2`, IUMA's commit 225afb1, extracted with
+    `git archive` into `workspace/components/UC1_Brain_Tumor-opt_v2/`. Before
+    anything is patched, every file of its `gpu_single_bsq/source` and
+    `svm_model` is checked against `uc1-patches/opt_v2/source-manifest.sha256`,
+    made from that commit's blobs: a missing, extra or changed file stops the
+    build. Its patches are `uc1-patches/opt_v2/*.patch`, it is staged in
+    `build/uc1/opt_v2/` (a -Variant in `build/uc1/variants/<Variant>/`), and
+    `build/uc1/UC1/` is never touched. SLIAFlow runs it only when
+    `SLIAFLOW_UC1_BUILD=opt_v2`.
+
+.PARAMETER CandidateSource
+    With -Candidate only: the extracted delivery to check and stage instead of
+    `workspace/components/UC1_Brain_Tumor-opt_v2`. Only for checking that the
+    manifest refuses a changed copy.
 #>
 [CmdletBinding()]
 param(
@@ -74,20 +91,53 @@ param(
 
     [switch]$SkipBuild,
 
-    [string]$PatchDirectory = (Join-Path $PSScriptRoot "uc1-patches"),
+    [string]$PatchDirectory,
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]{0,31}$')]
     [string]$Variant,
 
     [string]$Defines,
 
-    [switch]$Release
+    [switch]$Release,
+
+    [ValidateSet("opt_v2")]
+    [string]$Candidate,
+
+    [string]$CandidateSource
 )
 
 $ErrorActionPreference = "Stop"
 
-# The definitions GUIDE section 3.1-B gives every optimised binary (OPT=1).
-$productDefines = "-DOPTIMIZE_KMEANS=1 -DPCA_PD=1"
+$repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+
+if ($CandidateSource -and -not $Candidate) {
+    Write-Host "ERROR: -CandidateSource applies only to a -Candidate build." -ForegroundColor Red
+    exit 1
+}
+
+if ($Candidate) {
+    # opt_v2's Makefile COMMON_FLAGS, then PCA in single precision
+    # (upstream's OPT=2): the owner chose FP32 for the next round of trials on
+    # 2026-12-10, after FP64 and FP32 both passed the PCA oracle. FP64 (OPT=1),
+    # as the working build has it, is the variant -Defines "... -DPCA_PD=1".
+    # -DPOOL_FIX is what GUIDE.md builds the release with. -DMV_SERIAL: MSVC
+    # rejects the OpenMP array-section reduction of the parallel majority
+    # voting (C2059, C3031), even with /openmp:llvm.
+    $productDefines = "-DOPTIMIZE_KMEANS=0 -DKMEANS_SHARED=0 -DKMEANS_BPP -DKMEANS_BPP_SHARED -DCOD_MERGED -DPCA_PD=0 -DPOOL_FIX -DMV_SERIAL"
+    if ($CandidateSource) {
+        $vendoredRoot = [System.IO.Path]::GetFullPath($CandidateSource)
+    } else {
+        $vendoredRoot = Join-Path $repositoryRoot "workspace\components\UC1_Brain_Tumor-opt_v2"
+    }
+    $candidatePatches = Join-Path $PSScriptRoot "uc1-patches\$Candidate"
+    $manifestPath = Join-Path $candidatePatches "source-manifest.sha256"
+    if (-not $PatchDirectory) { $PatchDirectory = $candidatePatches }
+} else {
+    # The definitions GUIDE section 3.1-B gives every optimised binary (OPT=1).
+    $productDefines = "-DOPTIMIZE_KMEANS=1 -DPCA_PD=1"
+    $vendoredRoot = Join-Path $repositoryRoot "workspace\components\UC1_Brain_Tumor-GPU_optimization\UC1_Brain_Tumor-GPU_optimization"
+    if (-not $PatchDirectory) { $PatchDirectory = Join-Path $PSScriptRoot "uc1-patches" }
+}
 
 if (-not $Variant -and ($PSBoundParameters.ContainsKey("Defines") -or $Release)) {
     Write-Host "ERROR: -Defines and -Release apply only to a -Variant build." -ForegroundColor Red
@@ -97,13 +147,13 @@ if ($Variant -and -not $PSBoundParameters.ContainsKey("Defines")) {
     $Defines = $productDefines
 }
 
-$repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-$vendoredRoot = Join-Path $repositoryRoot "workspace\components\UC1_Brain_Tumor-GPU_optimization\UC1_Brain_Tumor-GPU_optimization"
 $vendoredSource = Join-Path $vendoredRoot "gpu_single_bsq\source"
 $vendoredModel = Join-Path $vendoredRoot "svm_model"
 
 if ($Variant) {
     $stagedRoot = Join-Path $repositoryRoot "build\uc1\variants\$Variant"
+} elseif ($Candidate) {
+    $stagedRoot = Join-Path $repositoryRoot "build\uc1\$Candidate"
 } else {
     $stagedRoot = Join-Path $repositoryRoot "build\uc1\UC1"
 }
@@ -114,7 +164,7 @@ $stagedRgbOutput = Join-Path $stagedSource "output\rgb"
 # The reference the hash assertion compares against: a fresh copy of the
 # vendored source with the same patches applied, rebuilt on every run. A
 # variant keeps its own, so building one never rewrites the product's.
-if ($Variant) {
+if ($Variant -or $Candidate) {
     $expectedSource = Join-Path $stagedRoot "expected\gpu_single_bsq\source"
 } else {
     $expectedSource = Join-Path $repositoryRoot "build\uc1\expected\gpu_single_bsq\source"
@@ -153,6 +203,55 @@ $binaries = @(
         )
     }
 )
+
+# The sources each delivery compiles, and its host compiler options. opt_v2
+# removed HySimeFilter/ and runs parts of the pipeline on CPU threads with
+# OpenMP. The Makefile's `-Xcompiler "-fopenmp -march=native -O3"` is gcc;
+# MSVC's /openmp is OpenMP 2.0, which lacks omp_set_max_active_levels, so the
+# LLVM runtime (/openmp:llvm, libomp140.x86_64.dll) is used. -march=native has
+# no MSVC counterpart and is left out; -ldl and -lgomp are POSIX-only.
+if ($Candidate) {
+    $sourceFiles = @(
+        "main.cu functions.cu functions_kmeans.cu functions_cuda.cu ^",
+        "     BitmapWriter.cpp data_loader.cpp ^",
+        "     -I. ^"
+    )
+    $hostFlags = "-Xcompiler `"/openmp:llvm`""
+    # The Makefile's release target is `-O3 -lineinfo`; its intermediate
+    # target is `-O3 -DPROFILE_MODE -DINTERMEDIATE_OUTPUT`.
+    $binaries = @(
+        [PSCustomObject]@{
+            Name = "stratum.opt.exe"
+            Flags = "-lineinfo"
+            Defines = $productDefines
+            EnforceWarnings = $true
+            ExpectedWarnings = @(
+                @{ Code = "#177-D"; Where = "functions_cuda.cu, error and nIter declared but never referenced; with -DPCA_PD=1 also mem_size_imageOutputPadded" },
+                @{ Code = "#550-D"; Where = "functions_cuda.cu, num_th_last_block and size_array set but never used" }
+            )
+        },
+        [PSCustomObject]@{
+            Name = "stratum.opt.intermediate.exe"
+            Flags = "-DPROFILE_MODE -DINTERMEDIATE_OUTPUT"
+            Defines = $productDefines
+            EnforceWarnings = $true
+            ExpectedWarnings = @(
+                @{ Code = "#177-D"; Where = "functions_cuda.cu, error and nIter declared but never referenced; with -DPCA_PD=1 also mem_size_imageOutputPadded" },
+                @{ Code = "#550-D"; Where = "functions_cuda.cu, num_th_last_block and size_array set but never used" }
+            )
+        }
+    )
+} else {
+    $sourceFiles = @(
+        "main.cu functions.cu functions_kmeans.cu functions_cuda.cu ^",
+        "     HySimeFilter\hysime.cu HySimeFilter\hysimefunc.cu HySimeFilter\lib.cu ^",
+        "     HySimeFilter\matrixlib.cpp HySimeFilter\matrixop.cpp ^",
+        "     HySimeFilter\ompfunc.cpp HySimeFilter\svd.cpp ^",
+        "     BitmapWriter.cpp data_loader.cpp ^",
+        "     -IHySimeFilter\ -I. ^"
+    )
+    $hostFlags = ""
+}
 
 # A variant is one of those two binaries, under the same name so that
 # measure-uc1.py runs it the same way, with other definitions. Its warnings are
@@ -260,6 +359,52 @@ function Invoke-Patches {
     }
 }
 
+function Assert-CandidateMatchesManifest {
+    param([string]$Root, [string]$Manifest)
+
+    # Every file under the extracted delivery is compared with the manifest,
+    # and every manifest entry must be there, so an added file is caught as
+    # well as a changed or missing one.
+    if (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) {
+        Stop-WithError "The candidate manifest is missing: $Manifest"
+    }
+    $expected = @{}
+    $commitLine = $null
+    foreach ($line in Get-Content -LiteralPath $Manifest) {
+        if ($line -match '^#.*commit ([0-9a-f]{40})') { $commitLine = $Matches[1] }
+        if ($line -match '^\s*(#|$)') { continue }
+        if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+            Stop-WithError "Unreadable line in ${Manifest}: $line"
+        }
+        $expected[$Matches[2]] = $Matches[1]
+    }
+    if ($expected.Count -eq 0) { Stop-WithError "$Manifest lists no file." }
+
+    $rootPath = (Resolve-Path -LiteralPath $Root).Path
+    $problems = @()
+    $seen = @{}
+    foreach ($file in Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force) {
+        $relativePath = $file.FullName.Substring($rootPath.Length).TrimStart('\').Replace('\', '/')
+        $seen[$relativePath] = $true
+        if (-not $expected.ContainsKey($relativePath)) {
+            $problems += "EXTRA    $relativePath"
+            continue
+        }
+        $actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected[$relativePath]) {
+            $problems += "CHANGED  $relativePath`n           manifest $($expected[$relativePath])`n           found    $actual"
+        }
+    }
+    foreach ($relativePath in $expected.Keys) {
+        if (-not $seen.ContainsKey($relativePath)) { $problems += "MISSING  $relativePath" }
+    }
+    if ($problems.Count -gt 0) {
+        foreach ($problem in ($problems | Sort-Object)) { Write-Host "  $problem" -ForegroundColor Red }
+        Stop-WithError "$Root is not commit $commitLine as $Manifest records it. Extract it again with git archive from IUMA's repository; nothing was staged or patched."
+    }
+    Write-Host "  $($expected.Count) file(s) equal the manifest of commit $commitLine."
+}
+
 function Test-IsBuildProduct {
     param([string]$RelativePath)
 
@@ -313,6 +458,9 @@ function Assert-StagedTreeIsUnchanged {
 }
 
 Write-Host "== STRATUM UC1 build =="
+if ($Candidate) {
+    Write-Host "Candidate:       $Candidate"
+}
 Write-Host "Vendored source: $vendoredSource"
 Write-Host "Staged build:    $stagedRoot"
 if ($Variant) {
@@ -325,6 +473,13 @@ if (-not (Test-Path -LiteralPath $vendoredSource -PathType Container)) {
 }
 if (-not (Test-Path -LiteralPath $vendoredModel -PathType Container)) {
     Stop-WithError "The vendored SVM model is missing: $vendoredModel"
+}
+
+if ($Candidate) {
+    # Before anything is copied or patched: is this the commit it claims to be?
+    Write-Host "-- Candidate manifest ($manifestPath) --"
+    Assert-CandidateMatchesManifest -Root $vendoredRoot -Manifest $manifestPath
+    Write-Host ""
 }
 
 # Capture the toolchain before anything else, so a machine change is detected
@@ -385,18 +540,15 @@ function Invoke-Uc1Build {
     # toolchain.
     $outputFlags = "-lcublas -O3"
     if ($Binary.Flags) { $outputFlags += " $($Binary.Flags)" }
+    if ($hostFlags) { $outputFlags += " $hostFlags" }
     $commandLines = @(
         "@echo off",
         "call `"$VcVarsPath`" >nul",
         "if errorlevel 1 exit /b 1",
         "cd /d `"$stagedSource`"",
         "if errorlevel 1 exit /b 1",
-        "nvcc main.cu functions.cu functions_kmeans.cu functions_cuda.cu ^",
-        "     HySimeFilter\hysime.cu HySimeFilter\hysimefunc.cu HySimeFilter\lib.cu ^",
-        "     HySimeFilter\matrixlib.cpp HySimeFilter\matrixop.cpp ^",
-        "     HySimeFilter\ompfunc.cpp HySimeFilter\svd.cpp ^",
-        "     BitmapWriter.cpp data_loader.cpp ^",
-        "     -IHySimeFilter\ -I. ^",
+        ("nvcc " + $sourceFiles[0])
+    ) + @($sourceFiles | Select-Object -Skip 1) + @(
         "     -gencode arch=compute_$computeCapability,code=sm_$computeCapability ^",
         "     -gencode arch=compute_$computeCapability,code=compute_$computeCapability ^",
         "     -std=c++17 ^",
@@ -531,6 +683,9 @@ Write-Host ""
 if ($Variant) {
     Write-Host "Variant $Variant ($($binaries[0].Name), $Defines) is in $stagedSource."
     Write-Host "SLIAFlow does not run it; measure it with scripts\development\measure-uc1.py."
+} elseif ($Candidate) {
+    Write-Host "Candidate $Candidate is in $stagedSource; build\uc1\UC1 was not touched."
+    Write-Host "SLIAFlow runs it only when started with SLIAFLOW_UC1_BUILD=$Candidate."
 } else {
     Write-Host "Press Capture in SLIAFlow to run stratum.opt.intermediate.exe on the configured cube."
 }

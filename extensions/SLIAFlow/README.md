@@ -52,7 +52,53 @@ workflow by itself. No console, Python service or OpenIGTLink link is involved.
    `FOUR_COLORS_MAP` in the UC1 source: green normal tissue, red tumour, blue
    hypervascularized, black background. `kmeans.bmp` is painted from cluster
    numbers that carry no fixed meaning, and `pca.bmp` is not a classification at
-   all. Nothing computes an accuracy or agreement figure.
+   all. Nothing computes an accuracy or agreement figure. The `kmeans.bmp`
+   caption says so: “Clústeres sin clase” (clusters without a class).
+
+### Trying the UC1 opt_v2 candidate (SLIA-044)
+
+IUMA's optimised UC1 (commit 225afb1) can be built beside the working build
+and selected for one session. This command stages the candidate with PCA in
+single precision (FP32), the owner's choice for the next round of trials. The
+working build remains the default while SLIA-044 evaluates capacity, output
+differences and the full Capture flow.
+
+```powershell
+.\scripts\development\build-uc1.ps1 -Candidate opt_v2
+$env:SLIAFLOW_UC1_BUILD = "opt_v2"
+.\build\SLIAFlow\SlicerWithSLIAFlow.exe
+```
+
+`SLIAFLOW_UC1_BUILD` is read at each Capture:
+
+| Value | UC1 that runs |
+| --- | --- |
+| not set, empty, or `current` | the working build, `build\uc1\UC1\` |
+| `opt_v2` | the candidate, `build\uc1\opt_v2\` |
+| anything else | none: Capture is refused, naming the variable, its value and the allowed values |
+
+With the candidate selected:
+
+- After Capture the status line ends with `UC1 build: opt_v2.`, and the
+  Slicer application log records the same. With the working build it ends
+  with `UC1 build: current.`
+- The UC1 process gets `STRATUM_POOL_GB` from `UC1_POOL_GB` (4) in
+  `SLIAFlowUc1Run.py`, the size of the GPU memory pool opt_v2 reserves at
+  start.
+- A run that prints `[POOL] FATAL` fails with that line, even if UC1 exits 0
+  and writes images, or is stopped by the 60 s timeout. The runner checks this
+  line for either build, but only opt_v2 prints it.
+- A cube with fewer than 15 lines or samples is refused before Capture freezes
+  anything, from disk or from IUMA's app, because opt_v2's KNN filter reads a
+  fixed 15 x 15 window.
+- With the 4 GiB pool and the SLIAFlow module open, the FP32 candidate ran a
+  1620 x 1620 tiled cube and exhausted the pool at 2160 x 2160. It then did
+  not exit, so such a Capture fails only at the 60 s timeout, with LiveView
+  frozen until then. IUMA's captures are at most 1301 x 1080. See
+  [UC1 performance](../../docs/development/uc1_performance.md#size-limit-1).
+
+Close the application, or start it from a new PowerShell window without the
+variable, to go back to the working build.
 
 Every output is marked `SLIAFlow.DataOrigin = simulated`, names its cube in
 `SLIAFlow.RecordedCase`, and carries the detail `real UC1 pipeline, recorded

@@ -39,17 +39,36 @@ exact pixel count per class of every kept run. It writes
 `build/uc1/trials/results/<trial>.json`. `sizes` tiles the mapped cube to
 growing sizes under `build/uc1/trials/cubes/`, runs UC1 on each (`--repeat`
 times) up to the first size that fails, and deletes every tiled cube and its
-outputs. `report` prints the results as Markdown tables. `recheck` checks and
-compares again the outputs the trials kept, after a change to the checks.
+outputs; it exits 1 when a size failed, after writing its results. `report`
+prints the results as Markdown tables. `recheck` checks and compares again the
+outputs the trials kept, after a change to the checks.
+
+`--build opt_v2` (SLIA-044) measures IUMA's candidate staged by
+`build-uc1.ps1 -Candidate opt_v2`: its binary, unless `--binary` names a
+candidate variant, with the model and `parameters.txt` of the tree the binary
+was built in, and STRATUM_POOL_GB from SLIAFlowUc1Run.UC1_POOL_GB, the value
+SLIAFlow gives it (`--pool-gb` replaces it, to force a pool failure). A run
+that prints `[POOL] FATAL` fails, whatever it exits with, and `sizes` refuses a
+size under opt_v2's 15-pixel minimum side, as SLIAFlow does. For each class image
+(`svm`, `knn`, `imageRGB`) a trial compared with another build's baseline also
+records, for each pair of runs, how many pixels went from each old class to
+each new one; `report` prints the pixels that changed class.
+
+    measure-uc1.py run optv2 --build opt_v2
+    measure-uc1.py run optv2-fp32 --build opt_v2 --binary build/uc1/variants/optv2-fp32/gpu_single_bsq/source/stratum.opt.intermediate.exe
+    measure-uc1.py sizes --build opt_v2 1080x1301
 
 Written for SLIAFlow. It never writes into `input/`, `workspace/components/` or
-`build/uc1/UC1/`, and holds `build/uc1/UC1/.uc1-runner.lock` while UC1 runs, so
-it never measures alongside a Capture.
+a staged build. Before it writes under `build/uc1/trials/` it holds
+`build/uc1/trials/.measure-uc1.lock`, which every invocation shares whichever
+build it measures, and then the measured build's `.uc1-runner.lock`, so it
+never measures alongside another measurement or a Capture.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import ctypes.wintypes
 import dataclasses
@@ -72,17 +91,37 @@ from pathlib import Path
 import numpy as np
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-PRODUCT_ROOT = REPOSITORY_ROOT / "build" / "uc1" / "UC1"
+SLIAFLOW_LIBRARY = REPOSITORY_ROOT / "extensions" / "SLIAFlow" / "SLIAFlow" / "SLIAFlowLib"
+# The builds, the pool size and the pool's failure line are SLIAFlow's own
+# (SLIA-044). SLIAFlowLib's __init__ imports Slicer, so the package is
+# registered without running it (see sliaflowModule).
+if "SLIAFlowLib" not in sys.modules:
+    _library = types.ModuleType("SLIAFlowLib")
+    _library.__path__ = [str(SLIAFLOW_LIBRARY)]
+    sys.modules["SLIAFlowLib"] = _library
+from SLIAFlowLib.SLIAFlowUc1Run import (  # noqa: E402
+    BUILD_ROOT_RELATIVE_PATHS,
+    CANDIDATE_BUILD_NAME,
+    CANDIDATE_MINIMUM_SIDE,
+    CURRENT_BUILD_NAME,
+    POOL_FATAL_MARKER,
+    UC1_POOL_ENVIRONMENT_VARIABLE,
+    UC1_POOL_GB,
+)
+
+PRODUCT_ROOT = REPOSITORY_ROOT / BUILD_ROOT_RELATIVE_PATHS[CURRENT_BUILD_NAME]
 PRODUCT_SOURCE = PRODUCT_ROOT / "gpu_single_bsq" / "source"
 PRODUCT_BINARY = PRODUCT_SOURCE / "stratum.opt.intermediate.exe"
 PRODUCT_PARAMETERS = PRODUCT_SOURCE / "parameters.txt"
 PRODUCT_MODEL = PRODUCT_ROOT / "svm_model"
+# The lock of the build being measured: set by selectBuild().
 LOCK_PATH = PRODUCT_ROOT / ".uc1-runner.lock"
 TRIALS_ROOT = REPOSITORY_ROOT / "build" / "uc1" / "trials"
+# Every invocation shares the trials folder, whichever build it measures.
+TRIALS_LOCK_PATH = TRIALS_ROOT / ".measure-uc1.lock"
 TRIAL_INPUT_ROOT = TRIALS_ROOT / "input"
 CUBES_ROOT = TRIALS_ROOT / "cubes"
 RESULTS_ROOT = TRIALS_ROOT / "results"
-SLIAFLOW_LIBRARY = REPOSITORY_ROOT / "extensions" / "SLIAFlow" / "SLIAFlow" / "SLIAFlowLib"
 # The capture every SLIAFlow session starts on (SLIAFlowCaptures.DEFAULT_CAPTURE_ID):
 # S-N-002-04, the cube that was input/002-04 until 2026-10-08.
 CONFIGURED_CUBE = (REPOSITORY_ROOT / "input" / "S-N-002-04" / "S-N-002-04"
@@ -272,14 +311,41 @@ def readParameters(path: Path) -> dict[str, str]:
     return dict(zip(PARAMETER_NAMES, values, strict=True))
 
 
+def stagedTree(binary: Path) -> Path:
+    """The staged tree a binary was built in: <tree>/gpu_single_bsq/source/<binary>."""
+    return binary.parent.parent.parent
+
+
+def selectBuild(arguments) -> tuple[Path, dict[str, str]]:
+    """The binary to measure and the environment it adds, for `--build` and `--binary`.
+
+    The model and parameters come from the tree the binary was built in, and
+    the lock held is that of the build `--build` names.
+    """
+    global LOCK_PATH
+    root = REPOSITORY_ROOT / BUILD_ROOT_RELATIVE_PATHS[arguments.build]
+    LOCK_PATH = root / ".uc1-runner.lock"
+    default = root / "gpu_single_bsq" / "source" / "stratum.opt.intermediate.exe"
+    binary = Path(arguments.binary).resolve() if getattr(arguments, "binary", None) else default
+    environment = {}
+    if arguments.build == CANDIDATE_BUILD_NAME:
+        environment[UC1_POOL_ENVIRONMENT_VARIABLE] = str(arguments.pool_gb)
+    return binary, environment
+
+
 def prepareTrialFolder(trial: str, binary: Path, parameters: dict[str, str]) -> Path:
-    """A fresh folder laid out as UC1 expects, with this trial's binary and parameters."""
+    """A fresh folder laid out as UC1 expects, with this trial's binary and parameters.
+
+    The model is that of the tree the binary was built in, so a candidate
+    runs with the model it was staged with.
+    """
     root = TRIALS_ROOT / trial
     shutil.rmtree(root, ignore_errors=True)
     source = root / "gpu_single_bsq" / "source"
     (source / "output" / "rgb").mkdir(parents=True)
     shutil.copy2(binary, source / binary.name)
-    shutil.copytree(PRODUCT_MODEL, root / "svm_model")
+    model = stagedTree(binary) / "svm_model"
+    shutil.copytree(model if model.is_dir() else PRODUCT_MODEL, root / "svm_model")
     (source / "parameters.txt").write_text(
         "".join(f"{parameters[name]}\n" for name in PARAMETER_NAMES), encoding="ascii")
     return source
@@ -338,6 +404,9 @@ def runUc1(source: Path, binaryName: str, inputFolder: Path, environment: dict[s
         "hostPeakWorkingSetMiB": peakWorkingSet,
         "hostPeakCommitMiB": peakCommit,
         "outputsWritten": sorted(path.name for path in output.glob("*.bmp")),
+        # opt_v2 carries on, and can exit 0, after its pool fails (SLIA-044).
+        "poolFatal": next((line.strip() for line in (stderr + "\n" + stdout).splitlines()
+                           if POOL_FATAL_MARKER in line), None),
         "stderrTail": stderr.strip().splitlines()[-3:],
         "stdoutTail": stdout.strip().splitlines()[-3:],
     }
@@ -345,13 +414,34 @@ def runUc1(source: Path, binaryName: str, inputFolder: Path, environment: dict[s
     return result
 
 
-def acquireLock() -> None:
+def createLock(path: Path, holder: str) -> None:
     try:
-        descriptor = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        raise SystemExit(f"ERROR: {LOCK_PATH} exists, so a UC1 run holds the build. Wait for it.") from None
+        raise SystemExit(f"ERROR: {path} exists, so {holder}. Wait for it.") from None
     os.write(descriptor, f"{os.getpid()}\n".encode("ascii"))
     os.close(descriptor)
+
+
+@contextlib.contextmanager
+def measurementLocks():
+    """The trials folder's lock, then the measured build's, held until the block ends.
+
+    The trial folders, the mapped input, the tiled cubes and the results are
+    shared by every invocation, whichever build it measures, so the first lock
+    keeps a second invocation from replacing them. The build's lock keeps a
+    Capture, or check-uc1.py, off the build while it is measured.
+    """
+    TRIALS_ROOT.mkdir(parents=True, exist_ok=True)
+    createLock(TRIALS_LOCK_PATH, "another measure-uc1.py is measuring")
+    try:
+        createLock(LOCK_PATH, "a UC1 run holds the build")
+        try:
+            yield
+        finally:
+            LOCK_PATH.unlink(missing_ok=True)
+    finally:
+        TRIALS_LOCK_PATH.unlink(missing_ok=True)
 
 
 def sha256(path: Path) -> str:
@@ -374,6 +464,24 @@ def classCounts(pixels: np.ndarray) -> dict[str, int]:
     # BMP stores blue, green, red.
     return {f"#{int(c[2]):02x}{int(c[1]):02x}{int(c[0]):02x}": int(n)
             for c, n in zip(colours[order], counts[order], strict=True)}
+
+
+def classTable(old: np.ndarray, new: np.ndarray) -> dict[str, int]:
+    """Pixels per (old class, new class), as "old>new", for two class images of one size."""
+    names = {colour: CLASS_NAMES.get(colour, colour) for colour in
+             set(classCounts(old)) | set(classCounts(new))}
+
+    def codes(pixels: np.ndarray) -> np.ndarray:
+        flat = pixels.reshape(-1, 3).astype(np.int64)
+        return flat[:, 2] << 16 | flat[:, 1] << 8 | flat[:, 0]
+
+    pairs, counts = np.unique(np.stack([codes(old), codes(new)], axis=1), axis=0,
+                              return_counts=True)
+    table = {}
+    for (oldCode, newCode), count in zip(pairs, counts, strict=True):
+        key = f"{names[f'#{int(oldCode):06x}']}>{names[f'#{int(newCode):06x}']}"
+        table[key] = int(count)
+    return table
 
 
 def differingPixels(first: np.ndarray, second: np.ndarray) -> int | None:
@@ -460,6 +568,12 @@ def describeOutputs(trial: str, baseline: str, readBmp) -> dict:
             counts = [classCounts(image) for image in mineImages]
             entry["classCountsPerRun"] = counts
             entry["classCountRange"] = countRange(counts)
+            if trial != baseline:
+                # Baseline run i against trial run i: which classes gain or
+                # lose pixels, and how many (SLIA-044).
+                entry["classTablesVsBaseline"] = [
+                    classTable(old, new) for old, new in zip(theirImages, mineImages, strict=False)
+                    if old.shape == new.shape]
         if name == "kmeans.bmp":
             entry["clusters"] = [len(classCounts(image)) for image in mineImages]
         if name == "pca.bmp" and mineImages[0].shape == theirImages[0].shape:
@@ -481,19 +595,27 @@ def summarise(values: list[float]) -> dict | None:
 
 
 def commandRun(arguments) -> int:
-    binary = Path(arguments.binary).resolve() if arguments.binary else PRODUCT_BINARY
+    binary, buildEnvironment = selectBuild(arguments)
     if not binary.is_file():
         print(f"ERROR: {binary} is missing. Build it with scripts\\development\\build-uc1.ps1.")
         return 1
-    parameters = readParameters(PRODUCT_PARAMETERS)
+    ownParameters = binary.parent / "parameters.txt"
+    parameters = readParameters(ownParameters if ownParameters.is_file() else PRODUCT_PARAMETERS)
     for assignment in arguments.set or []:
         name, _, value = assignment.partition("=")
         if name not in PARAMETERS_BY_NAME:
             print(f"ERROR: {name} is not a UC1 parameter. Known: {', '.join(PARAMETER_NAMES)}")
             return 1
         parameters[name] = value
-    environment = dict(assignment.partition("=")[::2] for assignment in arguments.env or [])
+    environment = dict(buildEnvironment)
+    environment.update(assignment.partition("=")[::2] for assignment in arguments.env or [])
+    with measurementLocks():
+        return measureTrial(arguments, binary, parameters, environment)
 
+
+def measureTrial(arguments, binary: Path, parameters: dict[str, str],
+                 environment: dict[str, str]) -> int:
+    """`run`'s measurement, with the locks held: it writes the shared trial folders."""
     _, uc1Input = prepareConfiguredInput()
     source = prepareTrialFolder(arguments.trial, binary, parameters)
     runsRoot = TRIALS_ROOT / arguments.trial / "runs"
@@ -505,34 +627,34 @@ def commandRun(arguments) -> int:
     readBmp = checkUc1Module().readBmp
     expected = expectedOutputs(binary.name)
     runs = []
-    acquireLock()
-    try:
-        for index in range(arguments.warmups + arguments.runs):
-            result = runUc1(source, binary.name, uc1Input.folder, environment, RUN_TIMEOUT_SEC)
-            counted = index >= arguments.warmups
-            result["warmUp"] = not counted
-            result["outputProblems"] = outputProblems(
-                source / "output" / uc1Input.folder.name, expected,
-                uc1Input.samples, uc1Input.lines, readBmp)
-            runs.append(result)
-            label = f"run {index - arguments.warmups + 1}" if counted else "warm-up"
-            print(f"  {label}: exit {result['exitCode']}, {result['wallSec']:.2f} s wall, "
-                  f"Time simulation {result['simulationMs']} ms, GPU +{result['gpuRiseMiB']} MiB, "
-                  f"host peak {result['hostPeakWorkingSetMiB'] or 0:.0f} MiB")
-            if result["exitCode"] != 0 or result["timedOut"]:
-                print(f"ERROR: the run failed: {result['stderrTail'] or result['stdoutTail']}")
-                return 1
-            if result["outputProblems"]:
-                # UC1 exits 0 after a failed CUDA call: the outputs are the only evidence.
-                print(f"ERROR: the run exited 0 but its outputs are wrong: "
-                      f"{'; '.join(result['outputProblems'])}")
-                return 1
-            if counted:
-                kept = runsRoot / f"run-{index - arguments.warmups + 1}"
-                shutil.rmtree(kept, ignore_errors=True)
-                shutil.copytree(source / "output" / uc1Input.folder.name, kept)
-    finally:
-        LOCK_PATH.unlink(missing_ok=True)
+    for index in range(arguments.warmups + arguments.runs):
+        result = runUc1(source, binary.name, uc1Input.folder, environment, RUN_TIMEOUT_SEC)
+        counted = index >= arguments.warmups
+        result["warmUp"] = not counted
+        result["outputProblems"] = outputProblems(
+            source / "output" / uc1Input.folder.name, expected,
+            uc1Input.samples, uc1Input.lines, readBmp)
+        runs.append(result)
+        label = f"run {index - arguments.warmups + 1}" if counted else "warm-up"
+        print(f"  {label}: exit {result['exitCode']}, {result['wallSec']:.2f} s wall, "
+              f"Time simulation {result['simulationMs']} ms, GPU +{result['gpuRiseMiB']} MiB, "
+              f"host peak {result['hostPeakWorkingSetMiB'] or 0:.0f} MiB")
+        if result["poolFatal"]:
+            print(f"ERROR: the run reported '{result['poolFatal']}' "
+                  f"(exit {result['exitCode']}); its outputs are not used")
+            return 1
+        if result["exitCode"] != 0 or result["timedOut"]:
+            print(f"ERROR: the run failed: {result['stderrTail'] or result['stdoutTail']}")
+            return 1
+        if result["outputProblems"]:
+            # UC1 exits 0 after a failed CUDA call: the outputs are the only evidence.
+            print(f"ERROR: the run exited 0 but its outputs are wrong: "
+                  f"{'; '.join(result['outputProblems'])}")
+            return 1
+        if counted:
+            kept = runsRoot / f"run-{index - arguments.warmups + 1}"
+            shutil.rmtree(kept, ignore_errors=True)
+            shutil.copytree(source / "output" / uc1Input.folder.name, kept)
 
     counted = [run for run in runs if not run["warmUp"]]
     stageNames = list(dict.fromkeys(name for run in counted for name in run["stagesMs"]))
@@ -542,6 +664,7 @@ def commandRun(arguments) -> int:
         comparison = describeOutputs(arguments.trial, baseline, readBmp)
     record = {
         "trial": arguments.trial,
+        "build": arguments.build,
         "command": " ".join(sys.argv),
         "binary": str(binary.relative_to(REPOSITORY_ROOT)
                       if binary.is_relative_to(REPOSITORY_ROOT) else binary),
@@ -625,14 +748,37 @@ MAX_TILED_SVM_DIFFERENCE = 0.001
 
 def commandSizes(arguments) -> int:
     readBmp = checkUc1Module().readBmp
-    inputModule, uc1Input = prepareConfiguredInput()
-    source = prepareTrialFolder("sizes", PRODUCT_BINARY, readParameters(PRODUCT_PARAMETERS))
+    binary, environment = selectBuild(arguments)
+    if not binary.is_file():
+        print(f"ERROR: {binary} is missing. Build it with scripts\\development\\build-uc1.ps1.")
+        return 1
+    if not runFolders(BASELINE_TRIAL):
+        # Without it every size would count as failed: its svm.bmp is the reference.
+        print(f"ERROR: the trial '{BASELINE_TRIAL}' has no runs. Make it first with: "
+              f"measure-uc1.py run {BASELINE_TRIAL} --build {CURRENT_BUILD_NAME}")
+        return 1
     ladder = [tuple(int(v) for v in size.split("x")) for size in arguments.sizes] or SIZE_LADDER
+    if arguments.build == CANDIDATE_BUILD_NAME:
+        narrow = [f"{samples}x{lines}" for samples, lines in ladder
+                  if min(samples, lines) < CANDIDATE_MINIMUM_SIDE]
+        if narrow:
+            # SLIAFlow refuses these before Capture: opt_v2's KNN window would read outside the cube.
+            print(f"ERROR: {', '.join(narrow)} has a side under {CANDIDATE_MINIMUM_SIDE} pixels, "
+                  f"opt_v2's minimum. Nothing was run.")
+            return 1
+    with measurementLocks():
+        return measureSizes(arguments, binary, environment, ladder, readBmp)
+
+
+def measureSizes(arguments, binary: Path, environment: dict[str, str], ladder, readBmp) -> int:
+    """`sizes`'s ladder, with the locks held: it writes the shared trial folders."""
+    inputModule, uc1Input = prepareConfiguredInput()
+    source = prepareTrialFolder("sizes", binary, readParameters(binary.parent / "parameters.txt"))
     state = machineState()
-    print(f"Size ladder on {PRODUCT_BINARY.name}: {state['power']}, {state['powerScheme']}, "
+    print(f"Size ladder on {binary} ({arguments.build}): {state['power']}, {state['powerScheme']}, "
           f"host memory free {state['hostMemoryFreeMiB']} MiB of {state['hostMemoryTotalMiB']}")
     results = []
-    acquireLock()
+    failedSize = None
     try:
         for samples, lines in ladder:
             started = time.perf_counter()
@@ -644,12 +790,13 @@ def commandSizes(arguments) -> int:
                 for attempt in range(1, arguments.repeat + 1):
                     freeBefore = machineState()["hostMemoryFreeMiB"]
                     output = source / "output" / folder.name
-                    result = runUc1(source, PRODUCT_BINARY.name, folder, {}, SIZE_TIMEOUT_SEC)
+                    result = runUc1(source, binary.name, folder, environment, SIZE_TIMEOUT_SEC)
                     problems = outputProblems(output, OUTPUTS, samples, lines, readBmp)
                     svmDifference = tiledSvmDifference(output, samples, lines, readBmp)
                     shutil.rmtree(output, ignore_errors=True)
                     wrong = svmDifference is None or svmDifference > MAX_TILED_SVM_DIFFERENCE
-                    failed = result["exitCode"] != 0 or result["timedOut"] or bool(problems) or wrong
+                    failed = (result["exitCode"] != 0 or result["timedOut"] or bool(problems)
+                              or wrong or bool(result["poolFatal"]))
                     anyFailed = anyFailed or failed
                     result.update({"samples": samples, "lines": lines, "attempt": attempt,
                                    "cubeBytes": cubeBytes, "cubeWriteSec": writeSec, "failed": failed,
@@ -666,26 +813,34 @@ def commandSizes(arguments) -> int:
                           f"peak {result['gpuPeakMiB']}), "
                           f"host peak {result['hostPeakWorkingSetMiB'] or 0:.0f} MiB "
                           f"(free before {freeBefore}), svm vs tiled baseline {svmText}"
-                          f"{', ' + '; '.join(problems) if problems else ''}")
+                          f"{', ' + '; '.join(problems) if problems else ''}"
+                          f"{', ' + result['poolFatal'] if result['poolFatal'] else ''}")
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
                 shutil.rmtree(source / "output" / folder.name, ignore_errors=True)
             if anyFailed:
+                failedSize = f"{samples} x {lines}"
                 print(f"  First failing size: {result['stderrTail'] or result['stdoutTail']}")
                 break
     finally:
-        LOCK_PATH.unlink(missing_ok=True)
         shutil.rmtree(CUBES_ROOT, ignore_errors=True)
     RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
-    # The default ladder is sizes.json; sizes asked for by name go beside it.
-    resultName = "sizes" if not arguments.sizes else "sizes-" + "-".join(arguments.sizes)
+    # The default ladder is sizes.json; sizes asked for by name go beside it,
+    # and another build's ladder carries its name, so it replaces none of these.
+    resultName = "sizes" if arguments.build == CURRENT_BUILD_NAME else f"sizes-{arguments.build}"
+    if arguments.sizes:
+        resultName += "-" + "-".join(arguments.sizes)
     if arguments.repeat > 1:
         resultName += f"-x{arguments.repeat}"
     resultPath = RESULTS_ROOT / f"{resultName}.json"
-    resultPath.write_text(json.dumps({"command": " ".join(sys.argv), "machine": state,
+    resultPath.write_text(json.dumps({"command": " ".join(sys.argv), "build": arguments.build,
+                                      "binarySha256": sha256(binary), "machine": state,
                                       "measuredAt": time.strftime("%Y-%m-%d %H:%M:%S"),
                                       "sizes": results}, indent=2), encoding="utf-8")
     print(f"Tiled cubes deleted: {not CUBES_ROOT.exists()}. Results: {resultPath}")
+    if failedSize is not None:
+        print(f"FAILED: {failedSize} did not run; the ladder stopped there.")
+        return 1
     return 0
 
 
@@ -769,6 +924,30 @@ def commandReport(arguments) -> int:
                 cells.append("0" if high == 0 else f"{int(statistics.median(counts))}"
                              + ("" if low == high else f" ({low}-{high})"))
             print(f"| {record['trial']} | {name.removesuffix('.bmp')} | " + " | ".join(cells) + " |")
+    compared = [record for record in trials if any(
+        "classTablesVsBaseline" in entry for entry in (record["outputs"] or {}).values())]
+    if compared:
+        print()
+        print("Pixels that changed class against the baseline, fewest-most over the pairs of runs "
+              "(baseline run i, trial run i):")
+        print()
+        print("| Trial | Baseline | Image | Old class > new class | Pixels |")
+        print("| --- | --- | --- | --- | --- |")
+        for record in compared:
+            for name in CLASS_OUTPUTS:
+                tables = (record["outputs"] or {}).get(name, {}).get("classTablesVsBaseline")
+                if not tables:
+                    continue
+                changes = sorted({key for table in tables for key in table
+                                  if key.split(">")[0] != key.split(">")[1]})
+                if not changes:
+                    print(f"| {record['trial']} | {record['baseline']} | {name.removesuffix('.bmp')} "
+                          f"| none | 0 |")
+                for key in changes:
+                    counts = [table.get(key, 0) for table in tables]
+                    low, high = min(counts), max(counts)
+                    print(f"| {record['trial']} | {record['baseline']} | {name.removesuffix('.bmp')} "
+                          f"| {key.replace('>', ' > ')} | {low if low == high else f'{low}-{high}'} |")
     for record in records:
         if "sizes" in record:
             print()
@@ -844,6 +1023,12 @@ def main() -> int:
                        help="sizes to run instead of the default ladder")
     sizes.add_argument("--repeat", type=int, default=1,
                        help="runs per size; the ladder stops after a size with any failed run")
+    for command in (run, sizes):
+        command.add_argument("--build", choices=sorted(BUILD_ROOT_RELATIVE_PATHS),
+                             default=CURRENT_BUILD_NAME,
+                             help="the staged UC1 measured: the working build or the opt_v2 candidate")
+        command.add_argument("--pool-gb", type=int, default=UC1_POOL_GB, metavar="GB",
+                             help="the candidate's STRATUM_POOL_GB instead of SLIAFlow's")
 
     commands.add_parser("report", help="print the results as Markdown tables")
     commands.add_parser("recheck", help="check and compare again the outputs every trial kept")

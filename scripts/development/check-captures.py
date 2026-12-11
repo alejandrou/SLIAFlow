@@ -42,6 +42,14 @@ Usage:
 `--input` checks the captures of another folder laid out as `input/`, such as a
 delivery before it is copied in.
 
+`--build opt_v2` checks IUMA's candidate 225afb1, staged by
+`build-uc1.ps1 -Candidate opt_v2` (SLIA-044), instead of the working build:
+step 1 adds the candidate's smallest cube (`Uc1Build.assertCubeSizeFits`, as
+SLIAFlow checks it before Capture), UC1 gets STRATUM_POOL_GB from
+SLIAFlowUc1Run.UC1_POOL_GB, as SLIAFlow gives it, and a run whose output holds
+`[POOL] FATAL` fails, even if it exits 0 with its images written. Its report
+goes to `build/captures/compatibility-opt_v2.md`.
+
 It prints a Markdown table at the end. A run over every capture in input/
 (no `--capture`, no other `--input`) also writes it to
 `build/captures/compatibility.md`, for docs/development/capture_compatibility.md;
@@ -98,14 +106,27 @@ from SLIAFlowLib.SLIAFlowUc1Input import (  # noqa: E402
     describeUc1Input,
     writeUc1Input,
 )
-from SLIAFlowLib.SLIAFlowUc1Run import Uc1RunError, assertUc1PathsFit  # noqa: E402
+from SLIAFlowLib.SLIAFlowUc1Run import (  # noqa: E402
+    BUILD_ROOT_RELATIVE_PATHS,
+    CURRENT_BUILD_NAME,
+    POOL_FATAL_MARKER,
+    UC1_POOL_ENVIRONMENT_VARIABLE,
+    UC1_POOL_GB,
+    Uc1Build,
+    Uc1RunError,
+    assertUc1PathsFit,
+)
 from SLIAFlowLib.SLIAFlowUc2Run import Uc2Build, Uc2RunError  # noqa: E402
 
 INPUT_ROOT = REPOSITORY_ROOT / "input"
-UC1_ROOT = REPOSITORY_ROOT / "build" / "uc1" / "UC1"
-UC1_SOURCE = UC1_ROOT / "gpu_single_bsq" / "source"
-UC1_EXECUTABLE = UC1_SOURCE / "stratum.opt.intermediate.exe"
-UC1_LOCK = UC1_ROOT / ".uc1-runner.lock"
+# The UC1 build under check, set by useUc1Build(); the working build by default.
+UC1_BUILD = Uc1Build.forRepository(REPOSITORY_ROOT, CURRENT_BUILD_NAME)
+UC1_ROOT = UC1_BUILD.root
+UC1_SOURCE = UC1_BUILD.sourceDirectory
+UC1_EXECUTABLE = UC1_BUILD.executablePath
+UC1_LOCK = UC1_BUILD.lockPath
+# STRATUM_POOL_GB for the candidate; None for the working build, which has no pool.
+UC1_POOL_SIZE = None
 # One folder for every capture, so that 16 captures leave one mapped cube.
 MAPPED_CASE_NAME = "check-capture"
 UC1_OUTPUTS = ("pca.bmp", "svm.bmp", "knn.bmp", "kmeans.bmp", "imageRGB.bmp",
@@ -143,12 +164,26 @@ def lastLines(text: str, count: int = 3) -> str:
     return " / ".join(lines[-count:]) or "no output"
 
 
+def useUc1Build(name: str, poolSize: int) -> None:
+    """Check the staged UC1 `name`: its tree, lock and, for the candidate, its pool."""
+    global UC1_BUILD, UC1_ROOT, UC1_SOURCE, UC1_EXECUTABLE, UC1_LOCK, UC1_POOL_SIZE
+    UC1_BUILD = Uc1Build.forRepository(REPOSITORY_ROOT, name)
+    UC1_ROOT = UC1_BUILD.root
+    UC1_SOURCE = UC1_BUILD.sourceDirectory
+    UC1_EXECUTABLE = UC1_BUILD.executablePath
+    UC1_LOCK = UC1_BUILD.lockPath
+    UC1_POOL_SIZE = poolSize if UC1_BUILD.isCandidate else None
+
+
 def runUc1(folder: Path) -> tuple[subprocess.CompletedProcess | None, float]:
+    environment = None
+    if UC1_POOL_SIZE is not None:
+        environment = dict(os.environ, **{UC1_POOL_ENVIRONMENT_VARIABLE: str(UC1_POOL_SIZE)})
     started = time.perf_counter()
     try:
         result = subprocess.run([str(UC1_EXECUTABLE), str(folder)], cwd=UC1_SOURCE,
                                 capture_output=True, text=True, errors="replace",
-                                timeout=UC1_TIMEOUT_SEC)
+                                timeout=UC1_TIMEOUT_SEC, env=environment)
     except subprocess.TimeoutExpired:
         result = None
     return result, time.perf_counter() - started
@@ -158,6 +193,7 @@ def checkCube(result: CaptureResult, inputRoot: Path, captureId: str) -> Uc1Inpu
     cube = loadCalibratedCube(captureHeader(inputRoot, captureId))
     result.size = f"{cube.lines} x {cube.samples}"
     uc1Input = describeUc1Input(cube, UC1_ROOT / "input")
+    UC1_BUILD.assertCubeSizeFits(uc1Input.lines, uc1Input.samples)
     assertUc1PathsFit(uc1Input)
     result.steps["Cube"] = "PASS"
     return uc1Input
@@ -181,6 +217,11 @@ def checkUc1(result: CaptureResult, uc1Input: Uc1Input) -> tuple[Path, np.ndarra
     result.uc1Seconds = elapsed
     if completed is None:
         result.steps["UC1"] = f"FAIL: no exit within the module's {UC1_TIMEOUT_SEC} s; killed"
+        return None
+    poolLine = next((line.strip() for line in (completed.stderr + "\n" + completed.stdout).splitlines()
+                     if POOL_FATAL_MARKER in line), None)
+    if poolLine:
+        result.steps["UC1"] = f"FAIL: exit {completed.returncode}, but UC1 reported '{poolLine}'"
         return None
     if completed.returncode != 0:
         result.steps["UC1"] = (f"FAIL: exit {completed.returncode}: "
@@ -314,12 +355,23 @@ def main() -> int:
                         help="check only this capture (repeatable); default: every capture")
     parser.add_argument("--input", type=Path, default=INPUT_ROOT, metavar="DIR",
                         help="the folder that holds the captures; default: input/")
+    parser.add_argument("--build", choices=sorted(BUILD_ROOT_RELATIVE_PATHS),
+                        default=CURRENT_BUILD_NAME,
+                        help="the staged UC1 to check: the working build or the opt_v2 candidate")
+    parser.add_argument("--pool-gb", type=int, default=UC1_POOL_GB, metavar="GB",
+                        help="the candidate's STRATUM_POOL_GB instead of SLIAFlow's")
     arguments = parser.parse_args()
     inputRoot = arguments.input.resolve()
+    useUc1Build(arguments.build, arguments.pool_gb)
+    report = REPORT if not UC1_BUILD.isCandidate else REPORT.with_name(
+        f"{REPORT.stem}-{UC1_BUILD.name}{REPORT.suffix}")
+    print(f"UC1 build: {UC1_BUILD.name} ({UC1_SOURCE})"
+          + (f", {UC1_POOL_ENVIRONMENT_VARIABLE}={UC1_POOL_SIZE}" if UC1_POOL_SIZE is not None else ""))
 
-    for executable, script in ((UC1_EXECUTABLE, "build-uc1.ps1"), (UC2_EXECUTABLE, "build-uc2.ps1")):
+    for executable, script in ((UC1_EXECUTABLE, UC1_BUILD.buildHint), (UC2_EXECUTABLE,
+                                                                         "scripts\\development\\build-uc2.ps1")):
         if not executable.is_file():
-            print(f"ERROR: {executable} is missing. Build it with scripts\\development\\{script}.")
+            print(f"ERROR: {executable} is missing. Build it with {script}.")
             return 1
     captureIds = arguments.capture or [capture.id for capture in findCaptures(inputRoot)]
     if not captureIds:
@@ -348,16 +400,19 @@ def main() -> int:
         UC1_LOCK.unlink(missing_ok=True)
         UC2_LOCK.unlink(missing_ok=True)
 
-    table = markdownTable(results, datetime.date.today().isoformat())
+    when = datetime.date.today().isoformat()
+    if UC1_BUILD.isCandidate:
+        when += f" on the UC1 {UC1_BUILD.name} candidate"
+    table = markdownTable(results, when)
     print()
     print(table)
     # The report is the whole of input/; a partial run would replace it with a few rows.
     if arguments.capture is None and inputRoot == INPUT_ROOT.resolve():
-        REPORT.parent.mkdir(parents=True, exist_ok=True)
-        REPORT.write_text(table, encoding="utf-8")
-        print(f"Written to {REPORT}")
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(table, encoding="utf-8")
+        print(f"Written to {report}")
     else:
-        print(f"Not written to {REPORT}: only a run over every capture in input/ writes it.")
+        print(f"Not written to {report}: only a run over every capture in input/ writes it.")
     failed = [result.id for result in results if not result.passed]
     print("PASS" if not failed else f"FAIL: {', '.join(failed)}")
     return 0 if not failed else 1

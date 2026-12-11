@@ -50,6 +50,35 @@ except ImportError:  # Outside Slicer, messages stay in English.
 
 EXECUTABLE_NAME = "stratum.opt.intermediate.exe"
 BUILD_ROOT_RELATIVE_PATH = Path("build") / "uc1" / "UC1"
+
+# SLIA-044. Which staged UC1 SLIAFlow runs: the working build unless the
+# application was started with SLIAFLOW_UC1_BUILD=opt_v2, IUMA's candidate
+# 225afb1 staged by `build-uc1.ps1 -Candidate opt_v2`. The variable is read
+# at each Capture. An environment variable rather than a setting, so a trial
+# ends when the shell that started it does.
+UC1_BUILD_ENVIRONMENT_VARIABLE = "SLIAFLOW_UC1_BUILD"
+CURRENT_BUILD_NAME = "current"
+CANDIDATE_BUILD_NAME = "opt_v2"
+BUILD_ROOT_RELATIVE_PATHS = {
+    CURRENT_BUILD_NAME: BUILD_ROOT_RELATIVE_PATH,
+    CANDIDATE_BUILD_NAME: Path("build") / "uc1" / CANDIDATE_BUILD_NAME,
+}
+
+# opt_v2 reserves its GPU memory as one pool at start, 30 GB unless
+# STRATUM_POOL_GB says otherwise; this laptop's RTX 5050 has 8 GB. The one
+# value SLIAFlow and the scripts check-uc1.py, check-captures.py and
+# measure-uc1.py give it, measured in SLIA-044 (uc1_local_build.md).
+UC1_POOL_ENVIRONMENT_VARIABLE = "STRATUM_POOL_GB"
+UC1_POOL_GB = 4
+# What opt_v2 prints when the pool cannot be reserved, or runs out during a
+# run. Neither stops it: it carries on with no pool or a null buffer and can
+# exit 0 with images written, so the line itself fails the run.
+POOL_FATAL_MARKER = "[POOL] FATAL"
+
+# opt_v2's KNN search reads a fixed 15 x 15 window (WINDOW_SIZE, parameters.h)
+# starting at max(0, min(lines - 15, row - 7)), and the same across: a side
+# under 15 reads outside the image.
+CANDIDATE_MINIMUM_SIDE = 15
 SOURCE_RELATIVE_PATH = Path("gpu_single_bsq") / "source"
 SVM_MODEL_DIRECTORY_NAME = "svm_model"
 OUTPUT_DIRECTORY_NAME = "output"
@@ -143,15 +172,70 @@ def assertUc1PathsFit(case) -> None:
                      bufferSize=MAX_PATH_LENGTH))
 
 
-class Uc1Build:
-    """The staged UC1 tree, laid out the way the binary's relative paths require."""
+def selectedUc1BuildName(environment=None) -> str:
+    """The UC1 build SLIAFLOW_UC1_BUILD names, or refuse a value that names none.
 
-    def __init__(self, root) -> None:
+    Unset or empty is the working build. The value is matched exactly: a
+    misspelt name would otherwise run a build the operator did not choose.
+    """
+    if environment is None:
+        environment = os.environ
+    value = environment.get(UC1_BUILD_ENVIRONMENT_VARIABLE, "")
+    if value == "":
+        return CURRENT_BUILD_NAME
+    if value not in BUILD_ROOT_RELATIVE_PATHS:
+        raise Uc1RunError(_(
+            "{variable} is '{value}', which names no UC1 build. Use {current} for the working "
+            "build or {candidate} for the candidate, or leave it unset."
+        ).format(variable=UC1_BUILD_ENVIRONMENT_VARIABLE, value=value,
+                 current=CURRENT_BUILD_NAME, candidate=CANDIDATE_BUILD_NAME))
+    return value
+
+
+class Uc1Build:
+    """The staged UC1 tree, laid out the way the binary's relative paths require.
+
+    `name` is the build it holds: the working one or the opt_v2 candidate,
+    which also sets the environment it is started with and the smallest cube
+    it takes.
+    """
+
+    def __init__(self, root, name=CURRENT_BUILD_NAME) -> None:
         self.root = Path(root)
+        self.name = name
 
     @classmethod
-    def forRepository(cls, repositoryRoot) -> "Uc1Build":
-        return cls(Path(repositoryRoot) / BUILD_ROOT_RELATIVE_PATH)
+    def forRepository(cls, repositoryRoot, name=CURRENT_BUILD_NAME) -> "Uc1Build":
+        return cls(Path(repositoryRoot) / BUILD_ROOT_RELATIVE_PATHS[name], name)
+
+    @property
+    def isCandidate(self) -> bool:
+        return self.name == CANDIDATE_BUILD_NAME
+
+    @property
+    def processEnvironment(self) -> dict:
+        """Variables added to Slicer's environment for this build's process; none for the working one."""
+        if self.isCandidate:
+            return {UC1_POOL_ENVIRONMENT_VARIABLE: str(UC1_POOL_GB)}
+        return {}
+
+    @property
+    def buildHint(self) -> str:
+        """The command that stages and builds this tree."""
+        if self.isCandidate:
+            return f"{BUILD_SCRIPT_HINT} -Candidate {self.name}"
+        return BUILD_SCRIPT_HINT
+
+    def assertCubeSizeFits(self, lines: int, samples: int) -> None:
+        """Refuse a cube this build cannot process safely, before anything is frozen or started."""
+        if not self.isCandidate:
+            return
+        if lines < CANDIDATE_MINIMUM_SIDE or samples < CANDIDATE_MINIMUM_SIDE:
+            raise Uc1RunError(_(
+                "The cube is {samples} x {lines} pixels. UC1 {build} needs at least {minimum} "
+                "in each direction: its KNN filter reads a fixed {minimum} x {minimum} window "
+                "and would read outside a smaller image."
+            ).format(samples=samples, lines=lines, build=self.name, minimum=CANDIDATE_MINIMUM_SIDE))
 
     @property
     def sourceDirectory(self) -> Path:
@@ -200,14 +284,14 @@ class Uc1Build:
             raise Uc1RunError(str(error)) from error
         if not self.executablePath.is_file():
             raise Uc1RunError(_("{executable} is not in {directory}. Build it with {script}.").format(
-                executable=EXECUTABLE_NAME, directory=self.sourceDirectory, script=BUILD_SCRIPT_HINT
+                executable=EXECUTABLE_NAME, directory=self.sourceDirectory, script=self.buildHint
             ))
         if not self.svmModelDirectory.is_dir():
             raise Uc1RunError(_(
                 "{model} is not in {root}. UC1 opens it as ../../{model} from {directory}. "
                 "Re-stage the build with {script}."
             ).format(model=SVM_MODEL_DIRECTORY_NAME, root=self.root,
-                     directory=self.sourceDirectory, script=BUILD_SCRIPT_HINT))
+                     directory=self.sourceDirectory, script=self.buildHint))
         for fileName, expectedSize in MODEL_FILE_SIZES.items():
             path = self.svmModelDirectory / fileName
             actualSize = path.stat().st_size if path.is_file() else None
@@ -221,12 +305,13 @@ class Uc1Build:
                     "{bands} bands. UC1 would classify against uninitialised weights. Re-stage "
                     "the build with {script}."
                 ).format(file=fileName, found=found, expected=expectedSize,
-                         bands=UC1_MODEL_BAND_COUNT, script=BUILD_SCRIPT_HINT))
+                         bands=UC1_MODEL_BAND_COUNT, script=self.buildHint))
         if case.bands != UC1_MODEL_BAND_COUNT:
             raise Uc1RunError(_(
                 "Cube {case} is mapped to {bands} bands, but the staged SVM model is sized for "
                 "{modelBands}."
             ).format(case=case.name, bands=case.bands, modelBands=UC1_MODEL_BAND_COUNT))
+        self.assertCubeSizeFits(case.lines, case.samples)
         assertUc1PathsFit(case)
 
     def acquireLock(self) -> None:
@@ -373,7 +458,8 @@ class OwnedProcess:
     def running(self) -> bool:
         return self._process is not None
 
-    def start(self, program: str, arguments, workingDirectory: str) -> None:
+    def start(self, program: str, arguments, workingDirectory: str, environment=None) -> None:
+        """Start `program`. `environment` holds variables added to Slicer's own, if any."""
         import qt
 
         if self._process is not None:
@@ -393,6 +479,11 @@ class OwnedProcess:
         for signal, slot in self._slots.items():
             process.connect(signal, slot)
         process.setWorkingDirectory(workingDirectory)
+        if environment:
+            processEnvironment = qt.QProcessEnvironment.systemEnvironment()
+            for key, value in environment.items():
+                processEnvironment.insert(key, value)
+            process.setProcessEnvironment(processEnvironment)
 
         timer = qt.QTimer()
         timer.setSingleShot(True)
@@ -482,6 +573,8 @@ class Uc1RunResult:
     stdout: str
     stderr: str
     elapsedSec: float
+    # The build that ran, so the status shown after Capture can name it (SLIA-044).
+    buildName: str = CURRENT_BUILD_NAME
 
 
 class Uc1Run:
@@ -533,6 +626,7 @@ class Uc1Run:
                 str(self.build.executablePath),
                 [str(self.case.folder)],
                 str(self.build.sourceDirectory),
+                self.build.processEnvironment,
             )
         except OSError as error:
             self._abandon()
@@ -577,6 +671,7 @@ class Uc1Run:
                     message = _("UC1 finished on cube {case} in {seconds} s.").format(
                         case=self.case.name, seconds=f"{elapsed:.1f}"
                     )
+                    message += " " + _("UC1 build: {build}.").format(build=self.build.name)
                 except Uc1RunError as error:
                     message = str(error)
         except Exception as error:
@@ -607,6 +702,7 @@ class Uc1Run:
             stdout=outcome.stdout,
             stderr=outcome.stderr,
             elapsedSec=elapsed,
+            buildName=self.build.name,
         ))
 
     def _processFailure(self, outcome: ProcessOutcome) -> str | None:
@@ -616,6 +712,19 @@ class Uc1Run:
                 "UC1 could not be started for cube {case}. Check that {executable} exists "
                 "and runs; build it with {script}."
             ).format(case=name, executable=self.build.executablePath, script=BUILD_SCRIPT_HINT)
+        if POOL_FATAL_MARKER in outcome.stdout or POOL_FATAL_MARKER in outcome.stderr:
+            # Before the timeout and the exit code: after this line the FP32
+            # candidate was seen to run until it was killed (SLIA-044), and the
+            # pool is then the cause, not the timeout.
+            message = _(
+                "UC1 reported '{line}' on cube {case}. Its GPU memory pool could not be "
+                "reserved or ran out, so it continued without the memory it needed and its "
+                "outputs cannot be trusted."
+            ).format(line=self._markerLine(outcome, POOL_FATAL_MARKER), case=name)
+            if outcome.timedOut:
+                message += " " + _("It was stopped after {seconds} s.").format(
+                    seconds=f"{self._timeoutSec:g}")
+            return message
         if outcome.timedOut:
             return _("UC1 timed out after {seconds} s on cube {case} and was stopped.").format(
                 seconds=f"{self._timeoutSec:g}", case=name
@@ -634,6 +743,13 @@ class Uc1Run:
                 "path, so its outputs cannot be trusted. Paths are limited to {limit} characters."
             ).format(marker=PATH_TOO_LONG_MARKER, case=name, limit=MAX_PATH_LENGTH - 1)
         return None
+
+    @staticmethod
+    def _markerLine(outcome: ProcessOutcome, marker: str) -> str:
+        for line in (outcome.stderr + "\n" + outcome.stdout).splitlines():
+            if marker in line:
+                return line.strip()
+        return marker
 
     @staticmethod
     def _lastErrorLine(outcome: ProcessOutcome) -> str:

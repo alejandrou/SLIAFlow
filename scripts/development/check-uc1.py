@@ -38,6 +38,26 @@ Four checks on the staged `stratum.opt.intermediate.exe` built by
 4. Missing weights (patch 0001). Run from a folder whose `../../svm_model`
    does not exist, UC1 must refuse with the band guard's message.
 
+`--build opt_v2` runs the same checks on IUMA's candidate 225afb1, staged by
+`build-uc1.ps1 -Candidate opt_v2` in `build/uc1/opt_v2/` (SLIA-044), against the
+same recorded run, plus:
+
+- `kmeans.bmp` must show as many clusters as `parameters.txt` asks K-means
+  for: opt_v2 dropped the writer and patch 0004 restores it.
+- `pca.bmp` must have the hash the candidate's FP32 build wrote on 2026-12-10
+  (CANDIDATE_RECORDED_SHA256), and still pass the PCA oracle; the other three
+  images keep the working build's hashes.
+- Smallest cube. The mapped cube cropped to 15 x 20 and 20 x 15, opt_v2's
+  smallest side (SLIAFlowUc1Run.CANDIDATE_MINIMUM_SIDE), must run and write its
+  six images at that size, and `kmeans.bmp`'s header must give its real size
+  (patch 0004 counts the row padding). Smaller cubes are refused by SLIAFlow
+  before Capture.
+
+The candidate is given STRATUM_POOL_GB from SLIAFlowUc1Run.UC1_POOL_GB, as
+SLIAFlow gives it; `--pool-gb` replaces it, to check that a pool that cannot be
+reserved, or one that runs out, fails the check. Any run whose output holds
+`[POOL] FATAL` fails, whatever its exit code and images.
+
 After a deliberate change - a new patch, GPU, driver or nvcc - review the
 difference, then record the build's run again with `--save-baseline`: it runs
 check 1, saves the six images in `--baseline`, which must not exist yet or be
@@ -51,6 +71,8 @@ Usage:
     .\\.venv\\Scripts\\python.exe scripts\\development\\check-uc1.py
     .\\.venv\\Scripts\\python.exe scripts\\development\\check-uc1.py --baseline D:/elsewhere
     .\\.venv\\Scripts\\python.exe scripts\\development\\check-uc1.py --save-baseline --baseline build/uc1/baseline-new
+    .\\.venv\\Scripts\\python.exe scripts\\development\\check-uc1.py --build opt_v2
+    .\\.venv\\Scripts\\python.exe scripts\\development\\check-uc1.py --build opt_v2 --pool-gb 64
 
 Written for SLIAFlow. It never writes into `input/` or `workspace/components/`.
 It holds `.uc1-runner.lock` for the whole check, as SLIAFlow does for a run.
@@ -65,6 +87,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import numpy as np
@@ -77,10 +100,30 @@ from uc_oracles import (
 )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-BUILD_ROOT = REPOSITORY_ROOT / "build" / "uc1" / "UC1"
+# The builds, the pool size and the pool's failure line are SLIAFlow's own
+# (SLIA-044). SLIAFlowLib's __init__ imports Slicer, so the package is
+# registered without running it, as check-captures.py does.
+_library = types.ModuleType("SLIAFlowLib")
+_library.__path__ = [str(REPOSITORY_ROOT / "extensions" / "SLIAFlow" / "SLIAFlow" / "SLIAFlowLib")]
+sys.modules["SLIAFlowLib"] = _library
+from SLIAFlowLib.SLIAFlowUc1Run import (  # noqa: E402
+    BUILD_ROOT_RELATIVE_PATHS,
+    CANDIDATE_BUILD_NAME,
+    CANDIDATE_MINIMUM_SIDE,
+    CURRENT_BUILD_NAME,
+    POOL_FATAL_MARKER,
+    UC1_POOL_ENVIRONMENT_VARIABLE,
+    UC1_POOL_GB,
+)
+
+# Set by useBuild() for the build under check; the working build by default.
+BUILD_NAME = CURRENT_BUILD_NAME
+BUILD_ROOT = REPOSITORY_ROOT / BUILD_ROOT_RELATIVE_PATHS[CURRENT_BUILD_NAME]
 SOURCE_DIRECTORY = BUILD_ROOT / "gpu_single_bsq" / "source"
 EXECUTABLE = SOURCE_DIRECTORY / "stratum.opt.intermediate.exe"
 LOCK_PATH = BUILD_ROOT / ".uc1-runner.lock"
+# The candidate's GPU pool, in GB; None for the working build, which has none.
+POOL_SIZE = None
 # The capture that was input/002-04 until 2026-10-08, byte for byte (SLIA-040).
 CUBE_FOLDER = REPOSITORY_ROOT / "input" / "S-N-002-04" / "S-N-002-04"
 DEFAULT_BASELINE = REPOSITORY_ROOT / "build" / "uc1" / "baseline-002-04"
@@ -103,6 +146,16 @@ RECORDED_BASELINE_SHA256 = {
     "imageRGB.bmp": "0fed1c7a24acfc87a8b4dc133802e00d3e23fbb73f6e5573d6b3172620769fc1",
 }
 OUTPUTS = (*RECORDED_SHA256, *KMEANS_OUTPUTS)
+# The candidate's PCA is single precision (build-uc1.ps1, owner's choice on
+# 2026-12-10), so its pca.bmp is its own: 267 of 1,166,400 pixels from the
+# working build's, one grey level each. This is the hash the FP32 build of
+# 225afb1 with patches 0001-0004 wrote in five of five runs on 2026-12-10
+# (trial optv2-fp32, uc1_changes.md). The PCA oracle is the independent check;
+# the other three images keep the working build's hashes.
+CANDIDATE_RECORDED_SHA256 = dict(
+    RECORDED_SHA256,
+    **{"pca.bmp": "22d052cd420427b09382390ebffc8c3dc97af65ad5db86e93eda4fd18526ec89"},
+)
 # Three times the largest difference seen between two of five runs on
 # 2026-10-07: 0.0068 % of kmeans.bmp, 0.0015 % of imageRGB.bmp.
 MAX_KMEANS_DIFFERING_FRACTION = 0.0002
@@ -118,6 +171,32 @@ MAPPED_CASE_NAME = "check-S-N-002-04"
 SHORT_READ_CASE_NAME = "short-read-check"
 # `../../svm_model` from here does not exist; UC1 also needs parameters.txt here.
 NO_MODEL_DIRECTORY = BUILD_ROOT / "no-model-check" / "run" / "source"
+# Line 13 of parameters.txt: the number of clusters K-means is asked for.
+KMEANS_K_LINE = 13
+# The mapped cube cropped to opt_v2's smallest side, both ways.
+BOUNDARY_SHAPES = ((CANDIDATE_MINIMUM_SIDE, 20), (20, CANDIDATE_MINIMUM_SIDE))
+
+
+def useBuild(name: str, poolSize: int | None) -> None:
+    """Point every check at the staged build `name`."""
+    global BUILD_NAME, BUILD_ROOT, SOURCE_DIRECTORY, EXECUTABLE, LOCK_PATH, POOL_SIZE
+    global GUARD_FOLDER, NO_MODEL_DIRECTORY
+    BUILD_NAME = name
+    BUILD_ROOT = REPOSITORY_ROOT / BUILD_ROOT_RELATIVE_PATHS[name]
+    SOURCE_DIRECTORY = BUILD_ROOT / "gpu_single_bsq" / "source"
+    EXECUTABLE = SOURCE_DIRECTORY / "stratum.opt.intermediate.exe"
+    LOCK_PATH = BUILD_ROOT / ".uc1-runner.lock"
+    GUARD_FOLDER = BUILD_ROOT / "input" / GUARD_CASE_NAME
+    NO_MODEL_DIRECTORY = BUILD_ROOT / "no-model-check" / "run" / "source"
+    POOL_SIZE = poolSize if name == CANDIDATE_BUILD_NAME else None
+
+
+def poolFailure(result: subprocess.CompletedProcess, case: str) -> list[str]:
+    """A run that printed the pool's failure line failed, whatever it exited with."""
+    for line in (result.stderr + "\n" + result.stdout).splitlines():
+        if POOL_FATAL_MARKER in line:
+            return [f"UC1 reported '{line.strip()}' on {case} (exit {result.returncode})"]
+    return []
 
 
 def checkPca(output: Path, reflectance: np.ndarray) -> list[str]:
@@ -139,13 +218,22 @@ def freshOutput(name: str) -> Path:
 
 
 def runUc1(folder: Path, timeoutSec=RUN_TIMEOUT_SEC,
-           cwd: Path = SOURCE_DIRECTORY) -> tuple[subprocess.CompletedProcess, float]:
-    """Run UC1 on one folder. On a timeout the process is killed and None returned."""
+           cwd: Path | None = None) -> tuple[subprocess.CompletedProcess, float]:
+    """Run UC1 on one folder. On a timeout the process is killed and None returned.
+
+    `cwd` defaults to the source folder of the build under check, looked up
+    now: useBuild() changes it after this function is defined.
+    """
+    if cwd is None:
+        cwd = SOURCE_DIRECTORY
+    environment = None
+    if POOL_SIZE is not None:
+        environment = dict(os.environ, **{UC1_POOL_ENVIRONMENT_VARIABLE: str(POOL_SIZE)})
     started = time.perf_counter()
     try:
         result = subprocess.run([str(EXECUTABLE), str(folder)], cwd=cwd,
                                 capture_output=True, text=True, errors="replace",
-                                timeout=timeoutSec)
+                                timeout=timeoutSec, env=environment)
     except subprocess.TimeoutExpired:
         result = None
     return result, time.perf_counter() - started
@@ -159,6 +247,9 @@ def runMappedCube(folder: Path, reflectance: np.ndarray) -> tuple[Path, list[str
     if result is None:
         return output, [f"UC1 did not finish on {MAPPED_CASE_NAME} within {RUN_TIMEOUT_SEC} s"]
     print(f"Mapped cube S-N-002-04: exit {result.returncode}, {elapsed:.2f} s")
+    pool = poolFailure(result, MAPPED_CASE_NAME)
+    if pool:
+        return output, pool
     if result.returncode != 0:
         return output, [f"UC1 exited with {result.returncode} on {MAPPED_CASE_NAME}: "
                         f"{result.stderr.strip()[-300:]}"]
@@ -178,12 +269,15 @@ def runMappedCube(folder: Path, reflectance: np.ndarray) -> tuple[Path, list[str
 
 def compareWithRecordedRun(output: Path, baseline: Path) -> list[str]:
     failures = []
-    for fileName, expected in RECORDED_SHA256.items():
+    candidate = BUILD_NAME == CANDIDATE_BUILD_NAME
+    recorded = CANDIDATE_RECORDED_SHA256 if candidate else RECORDED_SHA256
+    for fileName, expected in recorded.items():
         actual = hashlib.sha256((output / fileName).read_bytes()).hexdigest()
         same = actual == expected
         print(f"  {fileName:<24} {'identical' if same else 'DIFFERENT'}  {actual}")
         if not same:
-            failures.append(f"{fileName} differs from the run recorded on 2026-10-07 ({actual})")
+            when = "2026-12-10" if candidate and expected != RECORDED_SHA256[fileName] else "2026-10-07"
+            failures.append(f"{fileName} differs from the run recorded on {when} ({actual})")
 
     for fileName in KMEANS_OUTPUTS:
         reference = baseline / fileName
@@ -208,6 +302,77 @@ def compareWithRecordedRun(output: Path, baseline: Path) -> list[str]:
             failures.append(f"{fileName}: {fraction:.4%} of pixels differ, over "
                             f"{MAX_KMEANS_DIFFERING_FRACTION:.2%}")
     return failures
+
+
+def checkKmeansClusters(output: Path) -> list[str]:
+    """kmeans.bmp shows one colour per cluster K-means was asked for (patch 0004 on opt_v2)."""
+    lines = (SOURCE_DIRECTORY / "parameters.txt").read_text(encoding="ascii").split()
+    requested = int(lines[KMEANS_K_LINE - 1])
+    colours = len(np.unique(readBmp(output / "kmeans.bmp").reshape(-1, 3), axis=0))
+    print(f"  {'kmeans.bmp':<24} {colours} clusters shown, {requested} requested")
+    if colours != requested:
+        return [f"kmeans.bmp shows {colours} clusters, but K-means was asked for {requested}"]
+    return []
+
+
+def checkBoundaryCubes(mappedFolder: Path) -> list[str]:
+    """The mapped cube cropped to opt_v2's smallest side runs and writes its six images."""
+    failures = []
+    header = (mappedFolder / "raw.hdr").read_text(encoding="ascii")
+    full = np.fromfile(mappedFolder / "raw.dat", dtype="<f4")
+    samples = int(next(line.split("=")[1] for line in header.splitlines()
+                       if line.strip().startswith("samples")))
+    lines = int(next(line.split("=")[1] for line in header.splitlines()
+                     if line.strip().startswith("lines")))
+    bands = full.size // (samples * lines)
+    cube = full.reshape(bands, lines, samples)
+    for cropLines, cropSamples in BOUNDARY_SHAPES:
+        name = f"boundary-{cropSamples}x{cropLines}"
+        folder = BUILD_ROOT / "input" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        np.ascontiguousarray(cube[:, :cropLines, :cropSamples]).tofile(folder / "raw.dat")
+        (folder / "raw.hdr").write_text(
+            header.replace(f"samples = {samples}", f"samples = {cropSamples}")
+                  .replace(f"lines = {lines}", f"lines = {cropLines}"),
+            encoding="ascii")
+        output = freshOutput(name)
+        runStart = time.time()
+        result, elapsed = runUc1(folder)
+        if result is None:
+            failures.append(f"UC1 did not finish on {name} within {RUN_TIMEOUT_SEC} s")
+            continue
+        print(f"{name}: exit {result.returncode}, {elapsed:.2f} s")
+        failures += poolFailure(result, name)
+        if result.returncode != 0:
+            failures.append(f"UC1 exited with {result.returncode} on {name}: "
+                            f"{result.stderr.strip()[-300:]}")
+            continue
+        written = [fileName for fileName in OUTPUTS
+                   if (output / fileName).is_file()
+                   and (output / fileName).stat().st_mtime >= runStart - 1
+                   and readBmp(output / fileName).shape == (cropLines, cropSamples, 3)]
+        missing = sorted(set(OUTPUTS) - set(written))
+        print(f"  {len(written)} of {len(OUTPUTS)} images written at {cropSamples} x {cropLines}")
+        if missing:
+            failures.append(f"UC1 on {name} did not write {', '.join(missing)} at its size")
+        failures += kmeansFileSizeProblem(output / "kmeans.bmp", name)
+    return failures
+
+
+def kmeansFileSizeProblem(path: Path, name: str) -> list[str]:
+    """kmeans.bmp's header gives its real size: patch 0004 counts the row padding.
+
+    At a width whose rows are not a multiple of 4 bytes, the working build's
+    writer, which 0004 restores, left the padding out of bfSize. Only this
+    writer is checked: the others are IUMA's, and not patched.
+    """
+    if not path.is_file():
+        return []
+    data = path.read_bytes()
+    declared = int.from_bytes(data[2:6], "little")
+    if declared != len(data):
+        return [f"{path.name} on {name} declares {declared} bytes in its header and holds {len(data)}"]
+    return []
 
 
 def checkPatchedPaths(output: Path, reflectance: np.ndarray) -> list[str]:
@@ -263,6 +428,10 @@ def checkShortRead(mappedFolder: Path) -> list[str]:
         return [f"UC1 did not refuse the short cube within {RUN_TIMEOUT_SEC} s; it was killed"]
     message = next((line for line in result.stderr.splitlines() if "header describes" in line), "")
     print(f"{SHORT_READ_CASE_NAME}: exit {result.returncode}, {elapsed:.2f} s")
+    # A pool that could not be reserved also refuses the cube, for another reason.
+    pool = poolFailure(result, SHORT_READ_CASE_NAME)
+    if pool:
+        return pool
     print(f"  {message or '(no short read message)'}")
     failures = []
     if result.returncode == 0:
@@ -337,14 +506,25 @@ def main() -> int:
                         help="folder holding a saved run's kmeans.bmp and imageRGB.bmp on S-N-002-04")
     parser.add_argument("--save-baseline", action="store_true",
                         help="run on S-N-002-04 and save that run in --baseline instead of checking")
+    parser.add_argument("--build", choices=sorted(BUILD_ROOT_RELATIVE_PATHS),
+                        default=CURRENT_BUILD_NAME,
+                        help="the staged UC1 to check: the working build or the opt_v2 candidate")
+    parser.add_argument("--pool-gb", type=int, default=UC1_POOL_GB, metavar="GB",
+                        help="the candidate's STRATUM_POOL_GB instead of SLIAFlow's, to force "
+                             "a pool failure")
     arguments = parser.parse_args()
+    useBuild(arguments.build, arguments.pool_gb)
+    print(f"UC1 build: {BUILD_NAME} ({SOURCE_DIRECTORY})"
+          + (f", {UC1_POOL_ENVIRONMENT_VARIABLE}={POOL_SIZE}" if POOL_SIZE is not None else ""))
 
     problem = baselineLocationProblem(arguments.baseline)
     if problem:
         print(f"ERROR: --baseline {arguments.baseline}: {problem}.")
         return 1
     if not EXECUTABLE.is_file():
-        print(f"ERROR: {EXECUTABLE} is missing. Build it with scripts\\development\\build-uc1.ps1.")
+        hint = " -Candidate opt_v2" if BUILD_NAME == CANDIDATE_BUILD_NAME else ""
+        print(f"ERROR: {EXECUTABLE} is missing. Build it with "
+              f"scripts\\development\\build-uc1.ps1{hint}.")
         return 1
     try:
         descriptor = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -364,9 +544,13 @@ def main() -> int:
             if not failures:
                 failures += compareWithRecordedRun(output, arguments.baseline)
                 failures += checkPatchedPaths(output, reflectance)
+                if BUILD_NAME == CANDIDATE_BUILD_NAME:
+                    failures += checkKmeansClusters(output)
             failures += checkBandGuard()
             failures += checkShortRead(mappedFolder)
             failures += checkMissingWeights(mappedFolder)
+            if BUILD_NAME == CANDIDATE_BUILD_NAME:
+                failures += checkBoundaryCubes(mappedFolder)
     finally:
         LOCK_PATH.unlink(missing_ok=True)
 

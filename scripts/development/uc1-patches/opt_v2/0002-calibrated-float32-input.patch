@@ -1,0 +1,255 @@
+diff --git a/data_loader.cpp b/data_loader.cpp
+--- a/data_loader.cpp
++++ b/data_loader.cpp
+@@ -47,7 +47,11 @@ ErrorCode parse_arguments(const char *folder_path, AppConfig *config) {
+     char line[MAX_PATH_LENGTH];
+     int found_values = 0;
+ 
+-    while (fgets(line, sizeof(line), file) != NULL && found_values < 3) {
++    // SLIAFlow patch 0002: the header is read to the end, because `data type`
++    // may follow the dimensions. A header that does not declare it is read as
++    // uint16, as before this patch.
++    config->dataType = ENVI_DATA_TYPE_UINT16;
++    while (fgets(line, sizeof(line), file) != NULL) {
+         int value;
+ 		//printf("%s/n",line);
+         // Look for lines that match the pattern "val = <integer>"
+@@ -60,6 +64,8 @@ ErrorCode parse_arguments(const char *folder_path, AppConfig *config) {
+ 		} else if (sscanf(line, "samples = %d", &value) == 1) {
+ 			config->numberOfSamples = value;
+ 			found_values++;
++		} else if (sscanf(line, "data type = %d", &value) == 1) {
++			config->dataType = value;
+ 		}
+     }
+ 
+@@ -70,6 +76,10 @@ ErrorCode parse_arguments(const char *folder_path, AppConfig *config) {
+         fprintf(stderr, "Error: Expected 3 values in raw.hdr: bands, samples and lines, but found %d\n", found_values);
+         return ERR_INVALID_ARGUMENT;
+     }
++    if (config->dataType != ENVI_DATA_TYPE_UINT16 && config->dataType != ENVI_DATA_TYPE_FLOAT32) {
++        fprintf(stderr, "Error: raw.hdr declares data type %d; UC1 reads 12 (uint16 raw) or 4 (float32 calibrated)\n", config->dataType);
++        return ERR_INVALID_ARGUMENT;
++    }
+ 
+     return SUCCESS;
+ }
+diff --git a/data_loader.hpp b/data_loader.hpp
+--- a/data_loader.hpp
++++ b/data_loader.hpp
+@@ -10,6 +10,12 @@
+ 
+ #define MAX_PATH_LENGTH 128
+ 
++// SLIAFlow patch 0002: the ENVI data types raw.hdr may declare. uint16 is the
++// raw cube UC1 calibrates with its references; float32 is a cube that is
++// already calibrated reflectance and is read alone.
++#define ENVI_DATA_TYPE_UINT16 12
++#define ENVI_DATA_TYPE_FLOAT32 4
++
+ typedef enum {
+     SUCCESS = 0,
+     ERR_INVALID_ARGUMENT = 1,
+@@ -27,6 +33,7 @@ struct AppConfig{
+     size_t numberOfSamples;
+     size_t numberOfLines;
+     size_t numberOfBands;
++    int dataType;
+ };
+ 
+ struct PipelineConfig {
+diff --git a/functions.cu b/functions.cu
+--- a/functions.cu
++++ b/functions.cu
+@@ -74,7 +74,40 @@ void uploadImages_uint16(AppConfig *config, uint16_t **dev_whiteRef, uint16_t **
+ }
+ 
+ 
+-template <typename T> 
++// SLIAFlow patch 0002: read raw.dat as a float32 BSQ cube that is already
++// calibrated reflectance, into one block of the GPU pool, through the same
++// pinned staging buffer the uint16 path uses. Unlike the uint16 path, a pool
++// that cannot give the block, a missing file, a short read or a failed copy
++// to the GPU is reported, so the caller refuses the run instead of
++// classifying an empty buffer.
++bool uploadCalibratedImage_float32(AppConfig *config, float **dev_calibratedImage) {
++    size_t imageBytes = config->numberOfLines * config->numberOfSamples * config->numberOfBands * sizeof(float);
++    *dev_calibratedImage = (float*)pool_take(g_pool, imageBytes);
++    if (!*dev_calibratedImage) {
++        fprintf(stderr, "Error: the GPU pool cannot hold the %zu-byte cube\n", imageBytes);
++        return false;
++    }
++    FILE *fp = fopen(config->hsi_path, "rb");
++    if (!fp) {
++        fprintf(stderr, "Error: cannot open %s\n", config->hsi_path);
++        return false;
++    }
++    void *staging = host_pinned_buffer(3, imageBytes);
++    size_t readBytes = timed_fread(staging, 1, imageBytes, fp);
++    fclose(fp);
++    if (readBytes != imageBytes) {
++        fprintf(stderr, "Error: %s holds %zu bytes, the header describes %zu\n", config->hsi_path, readBytes, imageBytes);
++        return false;
++    }
++    cudaError_t copyStatus = timed_h2d(*dev_calibratedImage, staging, imageBytes, cudaMemcpyHostToDevice);
++    if (copyStatus != cudaSuccess) {
++        fprintf(stderr, "Error: copying the %zu-byte cube to the GPU failed: %s\n", imageBytes, cudaGetErrorString(copyStatus));
++        return false;
++    }
++    return true;
++}
++
++template <typename T>
+ void writeF(const char *filename, const T *vet, int r, int c){
+ 	static_assert(std::is_floating_point<T>::value, 
+                   "writeF requires a floating-point type");
+diff --git a/functions.h b/functions.h
+--- a/functions.h
++++ b/functions.h
+@@ -17,6 +17,8 @@ extern GpuPool *g_pool;
+ 
+ 
+ void uploadImages_uint16(AppConfig *config, uint16_t **dev_whiteRef, uint16_t **dev_darkRef, uint16_t **dev_rawImage);
++// SLIAFlow patch 0002: read a float32 BSQ cube that is already calibrated.
++bool uploadCalibratedImage_float32(AppConfig *config, float **dev_calibratedImage);
+ 
+ template <typename T> void writeF(const char *filename, const T *vet, int r, int c);
+ 
+diff --git a/functions_cuda.cu b/functions_cuda.cu
+--- a/functions_cuda.cu
++++ b/functions_cuda.cu
+@@ -47,7 +47,7 @@ __global__ void convertFloatToDoublePadded(double* __restrict__ dst,
+ }
+ #endif
+ 
+-__host__ int *computingClassification(AppConfig *config, uint16_t *dev_rawImage, uint16_t *dev_whiteRef, uint16_t *dev_darkRef, int numberOfLines, int numberOfSamples, int numberOfBands, double eps, int bands_pca, float min_prob, float max_prob, float *w, float *svm_data, int bin_class, int classes, int svm_iters, float svm_epsilon, int windowsize_costant, float lambda, int distance_metric, int safeBorderSizeSamples, int knn, int kmeans_k, float kmeans_minErr, int kmeans_maxIter){
++__host__ int *computingClassification(AppConfig *config, uint16_t *dev_rawImage, uint16_t *dev_whiteRef, uint16_t *dev_darkRef, int numberOfLines, int numberOfSamples, int numberOfBands, double eps, int bands_pca, float min_prob, float max_prob, float *w, float *svm_data, int bin_class, int classes, int svm_iters, float svm_epsilon, int windowsize_costant, float lambda, int distance_metric, int safeBorderSizeSamples, int knn, int kmeans_k, float kmeans_minErr, int kmeans_maxIter, float *dev_calibratedImage){
+     /*** Variables ***/
+ #if PCA_PD == 1
+     DEBUG_GREEN("PCA: double precision");
+@@ -260,8 +260,14 @@ __host__ int *computingClassification(AppConfig *config, uint16_t *dev_rawImage,
+                 (numberOfBands  + TILE_DIM - 1) / TILE_DIM);  // 3
+ 
+     TIMER_START(calibration_tiled, "calibration_tiled");
++    if (dev_calibratedImage != NULL) {
++        // SLIAFlow patch 0002: already calibrated, so only scaled and transposed.
++        scaleCalibratedAndConvertToBIP_Tiled<<<grid_tiled,block_tiled>>>(dev_calibrateImage, dev_calibratedImage,
++        numberOfBands, numberOfPixels);
++    } else {
+     calibrateAndConvertToBIP_Tiled<<<grid_tiled,block_tiled>>>(dev_calibrateImage, dev_rawImage, dev_darkRef, dev_whiteRef,
+     numberOfBands, numberOfPixels);
++    }
+     #if defined(PROFILE_MODE) 
+         cudaDeviceSynchronize();
+     #endif
+@@ -271,7 +277,12 @@ __host__ int *computingClassification(AppConfig *config, uint16_t *dev_rawImage,
+     nvtxRangePop();
+ 
+     // Release imageBase (imageBase + whiteRef + darkRef = 1×numberOfPixels×(numberOfBands+2)×sizeof(uint16_t))
++    if (dev_calibratedImage != NULL) {
++        // SLIAFlow patch 0002: the float32 cube's block, instead of the three uint16 images.
++        pool_give(g_pool, dev_calibratedImage, mem_size_normalizedImage);
++    } else {
+     pool_give(g_pool, dev_rawImage, mem_size_imageBase);
++    }
+ 
+     nvtxRangePushA("Normalization");
+     normalizedImage = (float*)pool_take(g_pool, mem_size_normalizedImage);
+@@ -872,6 +883,43 @@ __global__ void calibrateAndConvertToBIP_Tiled(
+ }
+ 
+ 
++// SLIAFlow patch 0002. The same tiled BSQ-to-BIP transpose as
++// calibrateAndConvertToBIP_Tiled, for a cube that is already calibrated
++// reflectance (1.0 = the white reference). It is multiplied by 100, the scale
++// UC1's own calibration writes, so every later stage sees the units it
++// sees on a uint16 cube.
++__global__ void scaleCalibratedAndConvertToBIP_Tiled(
++    float       * __restrict__ calibrateImageBIPOut,
++    const float * __restrict__ calibratedBSQ,
++    size_t numberOfBands,
++    size_t numberOfPixels)
++{
++    __shared__ float tile[TILE_DIM][TILE_DIM + 1];
++
++    int pixelIdx = blockIdx.x * TILE_DIM + threadIdx.x;
++    int bandIdx  = blockIdx.y * TILE_DIM + threadIdx.y;
++
++    for (int j = 0; j < TILE_DIM; j += BLOCK_ROWS) {
++        int b = bandIdx + j;
++        if (pixelIdx < numberOfPixels && b < numberOfBands) {
++            tile[threadIdx.y + j][threadIdx.x] = 100.0f * calibratedBSQ[(size_t)b * numberOfPixels + pixelIdx];
++        } else {
++            tile[threadIdx.y + j][threadIdx.x] = 0.0f;
++        }
++    }
++    __syncthreads();
++
++    int bandWrite  = blockIdx.y * TILE_DIM + threadIdx.x;
++    int pixelWrite = blockIdx.x * TILE_DIM + threadIdx.y;
++
++    for (int j = 0; j < TILE_DIM; j += BLOCK_ROWS) {
++        if ((pixelWrite + j) < numberOfPixels && bandWrite < numberOfBands) {
++            calibrateImageBIPOut[(size_t)(pixelWrite + j) * numberOfBands + bandWrite] = tile[threadIdx.x][threadIdx.y + j];
++        }
++    }
++}
++
++
+ __global__ void normalizeImgKernel_optimized(const float * __restrict__ calibratedImage, float * __restrict__ normalizedImage,
+                                       int numberOfBands, int numberOfPixels) {
+     // One warp (32 lanes) per pixel
+diff --git a/functions_cuda.cuh b/functions_cuda.cuh
+--- a/functions_cuda.cuh
++++ b/functions_cuda.cuh
+@@ -13,12 +13,16 @@
+ #include "data_loader.hpp"
+ #include "gpu_pool.hpp"
+ 
+-__host__ int *computingClassification(AppConfig *config, uint16_t *rawImage, uint16_t *whiteRef, uint16_t *darkRef, int numberOfLines, int numberOfSamples, int numberOfBands, double eps, int bands_pca, float min_prob, float max_prob, float *w, float *svm_data, int bin_class, int classes, int svm_iters, float svm_epsilon, int windowsize_costant, float lambda, int distance_metric, int safeBorderSizeSamples, int knn, int kmeans_k, float kmeans_minErr, int kmeans_maxIter);
++__host__ int *computingClassification(AppConfig *config, uint16_t *rawImage, uint16_t *whiteRef, uint16_t *darkRef, int numberOfLines, int numberOfSamples, int numberOfBands, double eps, int bands_pca, float min_prob, float max_prob, float *w, float *svm_data, int bin_class, int classes, int svm_iters, float svm_epsilon, int windowsize_costant, float lambda, int distance_metric, int safeBorderSizeSamples, int knn, int kmeans_k, float kmeans_minErr, int kmeans_maxIter, float *dev_calibratedImage);
+ /*PRE-PROCESSING*/
+ 
+ __global__ void calibrateAndConvertToBIP_Tiled(float * __restrict__ calibrateImageBIPOut,const uint16_t * __restrict__ rawBSQ,
+                                                const uint16_t * __restrict__ darkBSQ, const uint16_t * __restrict__ whiteBSQ, 
+                                                size_t numberOfBands,size_t numberOfPixels);
++// SLIAFlow patch 0002: the float32 counterpart of calibrateAndConvertToBIP_Tiled.
++__global__ void scaleCalibratedAndConvertToBIP_Tiled(float * __restrict__ calibrateImageBIPOut,
++                                                     const float * __restrict__ calibratedBSQ,
++                                                     size_t numberOfBands, size_t numberOfPixels);
+ __global__ void normalizeImgKernel_optimized(const float * __restrict__ calibratedImage, float * __restrict__ normalizedImage,
+                                              int numberOfBands, int numberOfPixels);
+ 
+diff --git a/main.cu b/main.cu
+--- a/main.cu
++++ b/main.cu
+@@ -125,6 +125,9 @@ int main(int argc, char **argv) {
+ 
+ 	//float *dev_whiteRef = NULL, *dev_darkRef = NULL, *dev_rawImage = NULL;
+ 	uint16_t *dev_whiteRef = NULL, *dev_darkRef = NULL, *dev_rawImage = NULL;
++	// SLIAFlow patch 0002: a float32 cube is already calibrated, so it is read
++	// alone and the references are never opened.
++	float *dev_calibratedImage = NULL;
+ 	DEBUG("Uploading Images and references");
+ 	//___________________READ IMAGES__________________//
+ 
+@@ -201,11 +204,18 @@ int main(int argc, char **argv) {
+ 		g_fread_ms = g_h2d_ms = 0; alloc_peak_reset();
+ 		nvtxRangePushA("Image");
+ 		TIMER_START(uploadImages, "Upload Images");
++		if (config.dataType == ENVI_DATA_TYPE_FLOAT32) {
++			if (!uploadCalibratedImage_float32(&config, &dev_calibratedImage)) {
++				fprintf(stderr, "Failed to read the calibrated float32 cube %s\n", config.hsi_path);
++				return EXIT_FAILURE;
++			}
++		} else {
+ 		uploadImages_uint16(&config, &dev_whiteRef, &dev_darkRef, &dev_rawImage);
++		}
+ 		TIMER_STOP(uploadImages, "Upload Images");
+ 		auto ti1 = std::chrono::high_resolution_clock::now();
+ 		if (mvMap) free(mvMap);
+-		mvMap = computingClassification(&config, dev_rawImage, dev_whiteRef, dev_darkRef, numberOfLines, numberOfSamples, numberOfBands, pca_epsilon, numberOfPcaBands, min_prob,max_prob, w_vector, dataMatlab, num_binary_classifiers, numberOfClasses, svm_iters,  svm_epsilon, windowsize_costant, lambda, distance_metric_flag, safeBorderSizeSamples, knn, kmeans_k, kmeans_minErr, kmeans_maxIter);
++		mvMap = computingClassification(&config, dev_rawImage, dev_whiteRef, dev_darkRef, numberOfLines, numberOfSamples, numberOfBands, pca_epsilon, numberOfPcaBands, min_prob,max_prob, w_vector, dataMatlab, num_binary_classifiers, numberOfClasses, svm_iters,  svm_epsilon, windowsize_costant, lambda, distance_metric_flag, safeBorderSizeSamples, knn, kmeans_k, kmeans_minErr, kmeans_maxIter, dev_calibratedImage);
+ 		cudaDeviceSynchronize();
+ 		nvtxRangePop();
+ 		auto ti2 = std::chrono::high_resolution_clock::now();

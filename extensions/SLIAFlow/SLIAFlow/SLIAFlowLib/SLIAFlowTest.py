@@ -1172,6 +1172,9 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             self.killed = False
             self.waitedMs = None
             self.deleted = False
+            # None until setProcessEnvironment is called: the child then
+            # inherits Slicer's environment unchanged.
+            self.environment = None
             self._stdout = b""
             self._stderr = b""
             self._exitCode = 0
@@ -1186,6 +1189,9 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
 
         def setWorkingDirectory(self, directory) -> None:
             self.workingDirectory = directory
+
+        def setProcessEnvironment(self, environment) -> None:
+            self.environment = environment
 
         def setProcessChannelMode(self, mode) -> None:
             pass
@@ -5754,6 +5760,298 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             self.assertFalse(widget.captureInProgress)
             self.assertIn("no wavelengths", widget.ui.statusLabel.text)
             self.assertIn("not classified", widget.ui.statusLabel.text)
+
+    # --- SLIA-044: the UC1 opt_v2 candidate -------------------------------------
+
+    UC1_BUILD_VARIABLE = "SLIAFLOW_UC1_BUILD"
+    UC1_CANDIDATE_BUILD = "opt_v2"
+    UC1_CURRENT_BUILD = "current"
+    UC1_CANDIDATE_MINIMUM_SIDE = 15
+    UC1_POOL_FATAL_MARKER = "[POOL] FATAL"
+    UC1_POOL_ENVIRONMENT_VARIABLE = "STRATUM_POOL_GB"
+    UC1_POOL_SCRIPTS = ("check-uc1.py", "check-captures.py", "measure-uc1.py")
+    KMEANS_CAPTION = "Clústeres sin clase"
+
+    @contextlib.contextmanager
+    def _uc1BuildVariable(self, value):
+        """Set or clear SLIAFLOW_UC1_BUILD for the block, then put back what was there."""
+        previous = os.environ.get(self.UC1_BUILD_VARIABLE)
+        if value is None:
+            os.environ.pop(self.UC1_BUILD_VARIABLE, None)
+        else:
+            os.environ[self.UC1_BUILD_VARIABLE] = value
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(self.UC1_BUILD_VARIABLE, None)
+            else:
+                os.environ[self.UC1_BUILD_VARIABLE] = previous
+
+    def _makeFixtureCandidateBuild(self, root: Path) -> dict:
+        """A placeholder of the staged candidate, laid out as build-uc1.ps1 -Candidate stages it."""
+        buildRoot = root / "build" / "uc1" / self.UC1_CANDIDATE_BUILD
+        source = buildRoot / "gpu_single_bsq" / "source"
+        (source / "output" / "rgb").mkdir(parents=True)
+        (source / "stratum.opt.intermediate.exe").write_bytes(b"test fixture, never run")
+        model = buildRoot / "svm_model"
+        model.mkdir(parents=True)
+        for fileName, size in self.UC1_MODEL_FILE_SIZES.items():
+            (model / fileName).write_bytes(b"\0" * size)
+        return {"candidateRoot": buildRoot, "candidateSource": source,
+                "candidateExecutable": source / "stratum.opt.intermediate.exe"}
+
+    def _startCandidateRun(self, root, *, lines=15, samples=16, timeoutSec=None):
+        """A Uc1Run of the candidate on a placeholder cube of the given size, with a fake process."""
+        uc1Run = self._helperModule("SLIAFlowUc1Run")
+        calibratedModule = self._helperModule("SLIAFlowCalibratedCube")
+        inputModule = self._helperModule("SLIAFlowUc1Input")
+        fixture = self._makeFixtureRepository(root, cube=False)
+        fixture.update(self._makeFixtureCandidateBuild(root))
+        header, _values = self._writeFixtureCalibratedCube(fixture["cubeFolder"], lines=lines,
+                                                           samples=samples)
+        build = uc1Run.Uc1Build.forRepository(root, self.UC1_CANDIDATE_BUILD)
+        case = inputModule.describeUc1Input(calibratedModule.loadCalibratedCube(header),
+                                            build.inputDirectory)
+        factory, processes = self._fakeProcessFactory()
+        results = []
+        timeout = {} if timeoutSec is None else {"timeoutSec": timeoutSec}
+        run = uc1Run.Uc1Run(build, case, results.append, processFactory=factory, **timeout)
+        return run, case, build, processes, results
+
+    def test_doneStatusNamesUc1Build(self) -> None:
+        """Manual step 1 expects the build that ran to be visible after Capture, not only in the log."""
+        for buildName in (self.UC1_CURRENT_BUILD, self.UC1_CANDIDATE_BUILD):
+            with self.subTest(build=buildName), self._captureSession() as session:
+                widget = session["widget"]
+                if buildName == self.UC1_CANDIDATE_BUILD:
+                    # The fixture repository holds build/uc1/UC1/gpu_single_bsq/source.
+                    candidate = self._makeFixtureCandidateBuild(Path(session["source"]).parents[4])
+                    session = dict(session, source=candidate["candidateSource"])
+                    # The fixture cube is smaller than the candidate's 15-pixel minimum.
+                    self._writeFixtureCalibratedCube(session["cubeFolder"], lines=15, samples=16)
+                with self._uc1BuildVariable(None if buildName == self.UC1_CURRENT_BUILD
+                                            else buildName):
+                    self._startFakeCamera(session)
+                    self._showFrame(session, 10)
+                    widget._onCaptureClicked()
+                    self.assertTrue(widget.captureInProgress, widget.ui.statusLabel.text)
+                    self._finishCapture(session)
+                status = widget.ui.statusLabel.text
+                self.assertIn("Done", status)
+                self.assertIn(f"UC1 build: {buildName}.", status)
+
+    def test_uc1BuildSelection(self) -> None:
+        """SLIAFLOW_UC1_BUILD picks the staged tree; anything unknown is refused, not guessed."""
+        uc1Run = self._helperModule("SLIAFlowUc1Run")
+        root = Path("C:/repository")
+        for value, folder in ((None, "UC1"), ("", "UC1"), ("current", "UC1"),
+                              (self.UC1_CANDIDATE_BUILD, self.UC1_CANDIDATE_BUILD)):
+            with self.subTest(value=value):
+                environment = {} if value is None else {self.UC1_BUILD_VARIABLE: value}
+                name = uc1Run.selectedUc1BuildName(environment)
+                build = uc1Run.Uc1Build.forRepository(root, name)
+                self.assertEqual(build.root, root / "build" / "uc1" / folder)
+                self.assertEqual(build.name, name)
+        for value in ("OPT_V2", "opt_v1", "UC1", "build/uc1/opt_v2"):
+            with self.subTest(value=value):
+                with self.assertRaises(uc1Run.Uc1RunError) as raised:
+                    uc1Run.selectedUc1BuildName({self.UC1_BUILD_VARIABLE: value})
+                message = str(raised.exception)
+                for fragment in (self.UC1_BUILD_VARIABLE, value, "current", self.UC1_CANDIDATE_BUILD):
+                    self.assertIn(fragment, message)
+
+        # The logic reads the variable each time it needs the build, so a
+        # restarted application with or without it runs the matching tree.
+        logic = SLIAFlowLogic()
+        with self._fixtureDirectory() as fixtureRoot:
+            logic.setRunEnvironment(repositoryRoot=fixtureRoot)
+            try:
+                with self._uc1BuildVariable(None):
+                    self.assertEqual(logic.uc1Build.root, fixtureRoot / "build" / "uc1" / "UC1")
+                with self._uc1BuildVariable(self.UC1_CANDIDATE_BUILD):
+                    self.assertEqual(logic.uc1Build.root,
+                                     fixtureRoot / "build" / "uc1" / self.UC1_CANDIDATE_BUILD)
+            finally:
+                logic.setRunEnvironment(repositoryRoot=None)
+
+    def test_uc1CandidateEnvironmentHasPoolSize(self) -> None:
+        """The candidate gets STRATUM_POOL_GB from the one constant; the working build gets nothing new."""
+        uc1Run = self._helperModule("SLIAFlowUc1Run")
+        self.assertEqual(uc1Run.UC1_POOL_ENVIRONMENT_VARIABLE, self.UC1_POOL_ENVIRONMENT_VARIABLE)
+        self.assertIsInstance(uc1Run.UC1_POOL_GB, int)
+        # The laptop's RTX 5050 has 8 GB, and Slicer holds part of it.
+        self.assertTrue(0 < uc1Run.UC1_POOL_GB < 8, uc1Run.UC1_POOL_GB)
+        with self._fixtureDirectory() as root:
+            run, case, build, processes, results = self._startCandidateRun(root)
+            run.start()
+            process = processes[0]
+            self.assertEqual(Path(process.program), build.executablePath)
+            self.assertEqual(Path(process.workingDirectory), build.sourceDirectory)
+            self.assertIsNotNone(process.environment,
+                                 "The candidate was started without STRATUM_POOL_GB, so with 30 GB")
+            self.assertEqual(process.environment.value(self.UC1_POOL_ENVIRONMENT_VARIABLE),
+                             str(uc1Run.UC1_POOL_GB))
+            # The rest is Slicer's own: PATH is how cuBLAS and the OpenMP runtime are found.
+            self.assertTrue(process.environment.contains("PATH"))
+            self._writeUc1Outputs(build.caseOutputDirectory(case.name), lines=case.lines,
+                                  samples=case.samples)
+            process.emitFinished(0)
+            self.assertTrue(results[0].success, results[0].message)
+            self.assertIn(self.UC1_CANDIDATE_BUILD, results[0].message,
+                          "The message does not say which UC1 build ran")
+            self.assertEqual(results[0].buildName, self.UC1_CANDIDATE_BUILD)
+        with self._fixtureDirectory() as root:
+            fixture = self._makeFixtureRepository(root)
+            run, case, build, processes, results = self._startRun(fixture)
+            run.start()
+            try:
+                self.assertIsNone(processes[0].environment,
+                                  "The working build's environment was changed")
+            finally:
+                run.cancel()
+
+    def _assertPoolFatalFails(self, line: bytes) -> None:
+        """`line` on either stream fails a run that exited 0 with every output written."""
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), self._fixtureDirectory() as root:
+                run, case, build, processes, results = self._startCandidateRun(root)
+                run.start()
+                self._writeUc1Outputs(build.caseOutputDirectory(case.name), lines=case.lines,
+                                      samples=case.samples)
+                processes[0].emitOutput(**{stream: line})
+                processes[0].emitFinished(0)
+                self.assertEqual(len(results), 1)
+                self.assertFalse(results[0].success, "A pool failure was reported as a result")
+                self.assertIsNone(results[0].outputs, "Outputs of a pool failure were handed on")
+                self.assertIn(self.UC1_POOL_FATAL_MARKER, results[0].message)
+                self.assertFalse(build.lockPath.exists())
+
+    def test_uc1PoolFatalFailsRun(self) -> None:
+        """A pool that cannot be reserved: UC1 says so, carries on without it, and exits 0."""
+        self._assertPoolFatalFails(
+            b"[POOL] FATAL: cudaMalloc failed for pool (64424509440 bytes): out of memory\n")
+        # The working build never prints the marker, but the check is the same for it.
+        with self._fixtureDirectory() as root:
+            fixture = self._makeFixtureRepository(root)
+            run, case, build, processes, results = self._startRun(fixture)
+            run.start()
+            self._writeUc1Outputs(build.caseOutputDirectory(case.name))
+            processes[0].emitOutput(stderr=b"[POOL] FATAL: cudaMalloc failed for pool\n")
+            processes[0].emitFinished(0)
+            self.assertFalse(results[0].success)
+
+    def test_uc1PoolFatalWithExitZeroAndOutputs(self) -> None:
+        """A pool that runs out mid-run hands back a null pointer; UC1 still exits 0 with BMPs."""
+        self._assertPoolFatalFails(
+            b"[POOL] FATAL: out of pool memory (need 467251200, bump=1073741000, cap=1073741824)\n")
+
+    def test_uc1PoolFatalThenTimeoutNamesThePool(self) -> None:
+        """Measured 2026-12-10: the FP32 candidate printed the pool line, then ran until it was killed.
+
+        The timeout stops it; the message must still give the pool line, the cause.
+        """
+        with self._fixtureDirectory() as root:
+            run, case, build, processes, results = self._startCandidateRun(root, timeoutSec=0.05)
+            run.start()
+            processes[0].emitOutput(
+                stderr=b"[POOL] FATAL: out of pool memory (need 433906752, bump=867801976, cap=1073741824)\n")
+            deadline = time.monotonic() + 5.0
+            while not results and time.monotonic() < deadline:
+                slicer.app.processEvents()
+                time.sleep(0.01)
+            self.assertEqual(len(results), 1, "The timeout never ended the run")
+            self.assertFalse(results[0].success)
+            self.assertTrue(processes[0].killed)
+            self.assertIn(self.UC1_POOL_FATAL_MARKER, results[0].message)
+            self.assertIn("stopped", results[0].message)
+            self.assertFalse(build.lockPath.exists())
+
+    def test_uc1PoolSizeHasOneSource(self) -> None:
+        """The three scripts take the pool size, and its variable's name, from SLIAFlowUc1Run."""
+        import ast
+
+        uc1Run = self._helperModule("SLIAFlowUc1Run")
+        scripts = uc1Run.findRepositoryRoot(__file__) / "scripts" / "development"
+        for name in self.UC1_POOL_SCRIPTS:
+            with self.subTest(script=name):
+                tree = ast.parse((scripts / name).read_text(encoding="utf-8"))
+                imported = {alias.name for node in ast.walk(tree)
+                            if isinstance(node, ast.ImportFrom)
+                            and node.module == "SLIAFlowLib.SLIAFlowUc1Run"
+                            for alias in node.names}
+                for constant in ("UC1_POOL_GB", "UC1_POOL_ENVIRONMENT_VARIABLE"):
+                    self.assertIn(constant, imported,
+                                  f"{name} does not import {constant} from SLIAFlowUc1Run")
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Constant) and node.value == self.UC1_POOL_ENVIRONMENT_VARIABLE:
+                        self.fail(f"{name} line {node.lineno} spells the variable out itself")
+                    targets = (node.targets if isinstance(node, ast.Assign)
+                               else [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign))
+                               else [])
+                    for target in targets:
+                        if isinstance(target, ast.Name) and "POOL_GB" in target.id.upper():
+                            self.fail(f"{name} line {node.lineno} defines its own pool size, "
+                                      f"{target.id}")
+
+    def test_uc1CandidateRefusesNarrowCubeFromDisk(self) -> None:
+        """A side under 15 is refused before Capture freezes anything; 15 runs."""
+        for lines, samples, refused in ((14, 20, True), (20, 14, True), (15, 20, False),
+                                        (20, 15, False)):
+            with self.subTest(lines=lines, samples=samples), \
+                    self._captureSession(cube=False) as session, \
+                    self._uc1BuildVariable(self.UC1_CANDIDATE_BUILD):
+                self._writeFixtureCalibratedCube(session["cubeFolder"], lines=lines,
+                                                 samples=samples)
+                session.update(self._makeFixtureCandidateBuild(session["root"]))
+                widget = session["widget"]
+                self._startFakeCamera(session)
+                self._showFrame(session, 30)
+                widget._onCaptureClicked()
+                self._assertNarrowCubeOutcome(session, lines, samples, refused)
+
+    def test_uc1CandidateRefusesNarrowCubeFromApp(self) -> None:
+        """The same limit for a cube received from the app, checked before Capture freezes anything."""
+        for lines, samples, refused in ((14, 20, True), (20, 14, True), (15, 20, False)):
+            with self.subTest(lines=lines, samples=samples), \
+                    self._appSourceCaptureSession() as session, \
+                    self._uc1BuildVariable(self.UC1_CANDIDATE_BUILD):
+                session.update(self._makeFixtureCandidateBuild(session["root"]))
+                self._captureReceivedCube(
+                    session, self._floatCubeValues(109, lines=lines, samples=samples))
+                self._assertNarrowCubeOutcome(session, lines, samples, refused)
+
+    def _assertNarrowCubeOutcome(self, session, lines, samples, refused) -> None:
+        widget = session["widget"]
+        status = widget.ui.statusLabel.text
+        if refused:
+            self.assertFalse(widget.captureInProgress, status)
+            self.assertFalse(widget.liveViewFrozen)
+            self.assertEqual(session["processes"], [])
+            self.assertEqual(list(session["captures"].glob("*.png")), [], "A snapshot was saved")
+            self.assertIn(f"{samples} x {lines}", status)
+            self.assertIn(str(self.UC1_CANDIDATE_MINIMUM_SIDE), status)
+        else:
+            self._assertCaptureRuns(widget)
+            self.assertEqual(Path(session["processes"][-1].program),
+                             session["candidateExecutable"])
+
+    def test_uc1KmeansCaption(self) -> None:
+        """kmeans.bmp says on its panel that its colours are clusters, not classes."""
+        with self._capturedPresentation() as (session, layoutManager):
+            widget = session["widget"]
+            widget._parameterNode.resultOutput = "kmeans.bmp"
+            widget._onResultOutputChanged()
+            self._waitForCaption(widget, layoutManager, widget.RESULT_VIEW_NAME,
+                                 (self.CALIBRATED_CUBE_NAME, self.KMEANS_CAPTION))
+            for fileName in ("svm.bmp", "knn.bmp", "pca.bmp", "imageRGB.bmp"):
+                with self.subTest(output=fileName):
+                    widget._parameterNode.resultOutput = fileName
+                    widget._onResultOutputChanged()
+                    self._waitForUi(
+                        lambda: self.KMEANS_CAPTION not in widget.panelCaption(
+                            widget.RESULT_VIEW_NAME),
+                        f"the K-means caption to leave {fileName}")
 
     def test_cubeCompletedDuringACaptureWaitsForItsEnd(self) -> None:
         first = self._floatCubeValues(109)

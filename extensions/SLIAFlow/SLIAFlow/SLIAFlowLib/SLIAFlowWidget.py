@@ -164,6 +164,9 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         "Done: UC1 results for {cube} are shown. They are not validated: UC1's "
         "model was trained on another camera. Snapshot saved as {snapshot}."
     )
+    # SLIA-044: appended to the Done status, so the build that ran is visible
+    # after Capture while SLIAFLOW_UC1_BUILD can select the candidate.
+    CAPTURE_DONE_BUILD_STATUS = _("UC1 build: {build}.")
     CAPTURE_FAILED_STATUS = _("Failed: {message} Press Capture to try again.")
     CAPTURE_FAILED_CASE_STATUS = _("Failed on {cube}: {message} Press Capture to try again.")
     # SLIA-036: Capture on the last cube from the app needs one.
@@ -215,6 +218,10 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         "Waiting for a complete cube from the app.\nConnect under Connections."
     )
     RESULT_CAPTION = _("Result for {cube}")
+    # SLIA-044, the owner's wording: kmeans.bmp colours clusters that have no
+    # class, so its panel says so under the cube's name.
+    KMEANS_CAPTION = _("Clústeres sin clase")
+    KMEANS_OUTPUT = "kmeans.bmp"
     CUBE_UNREADABLE_MESSAGE = _("The hyperspectral cube could not be shown.\n{reason}")
     CAPTION_FONT_SIZE = 13
     # Top of HS Cube and of the live pane, clear of the volume names and probe
@@ -820,6 +827,14 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # Refused before anything is frozen or saved.
             self._setStatus(self.CAPTURE_NO_RECEIVED_CUBE_STATUS)
             return
+        if self._cubeSourceIsApp():
+            # SLIA-044: a cube the selected UC1 cannot process safely, such as
+            # one under opt_v2's 15-pixel window, is refused here too.
+            try:
+                self.logic.assertUc1TakesReceivedCube(self.logic.receivedCubeNode())
+            except Uc1RunError as error:
+                self._setStatus(self.CAPTURE_FAILED_STATUS.format(message=error))
+                return
         if not self._cubeSourceIsApp():
             # SLIA-040: the chosen capture is the one this Capture reads. One
             # UC1 cannot run on (gone from input/, a bad cube, a name or path
@@ -1358,6 +1373,8 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.CAPTURE_DONE_STATUS.format(
                 **self._cubeText(result.case.name), snapshot=self._captureSnapshotName
             )
+            + " "
+            + self.CAPTURE_DONE_BUILD_STATUS.format(build=result.buildName)
         )
         self._endCapture()
         self._showResult()
@@ -1490,12 +1507,11 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 self._removeWaitingAnnotation()
                 # Until SLIA-033 the result is not from the cube HS Cube shows,
                 # so the panel names its own.
-                self._showPanelCaption(
-                    self.RESULT_VIEW_NAME,
-                    self.RESULT_CAPTION.format(
-                        **self._cubeText(self._resultCaseName, self._resultSimulated)),
-                    layoutManager,
-                )
+                caption = self.RESULT_CAPTION.format(
+                    **self._cubeText(self._resultCaseName, self._resultSimulated))
+                if self._selectedOutput() == self.KMEANS_OUTPUT:
+                    caption += "\n" + self.KMEANS_CAPTION
+                self._showPanelCaption(self.RESULT_VIEW_NAME, caption, layoutManager)
                 boundBefore = composite.GetBackgroundVolumeID()
                 composite.SetBackgroundVolumeID(node.GetID())
                 # Cubes can differ in size, so every new result is framed

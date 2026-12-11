@@ -51,6 +51,7 @@ from .SLIAFlowUc1Run import (
     Uc1RunError,
     assertUc1PathsFit,
     findRepositoryRoot,
+    selectedUc1BuildName,
 )
 from .SLIAFlowUc2Run import (
     CALIBRATED_DATA_NAME,
@@ -579,8 +580,9 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         """
         header = self.calibratedCubeHeader
         try:
-            uc1Input = describeUc1Input(self.loadConfiguredCalibratedCube(),
-                                        self.uc1Build.inputDirectory)
+            build = self.uc1Build
+            uc1Input = describeUc1Input(self.loadConfiguredCalibratedCube(), build.inputDirectory)
+            build.assertCubeSizeFits(uc1Input.lines, uc1Input.samples)
             assertUc1PathsFit(uc1Input)
             return uc1Input
         except (CalibratedCubeError, Uc1RunError) as error:
@@ -591,7 +593,8 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
 
     @property
     def uc1Build(self) -> Uc1Build:
-        return Uc1Build.forRepository(self.repositoryRoot)
+        """The staged UC1 SLIAFLOW_UC1_BUILD selects, read now (SLIA-044). Raises Uc1RunError."""
+        return Uc1Build.forRepository(self.repositoryRoot, selectedUc1BuildName())
 
     @property
     def uc2Build(self) -> Uc2Build:
@@ -1195,7 +1198,19 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
 
     def uc1InputFor(self, cube: CalibratedCube) -> Uc1Input:
         """What UC1 runs on for a given calibrated cube, checked against the band mapping."""
-        return describeUc1Input(cube, self.uc1Build.inputDirectory)
+        build = self.uc1Build
+        uc1Input = describeUc1Input(cube, build.inputDirectory)
+        build.assertCubeSizeFits(uc1Input.lines, uc1Input.samples)
+        return uc1Input
+
+    def assertUc1TakesReceivedCube(self, node) -> None:
+        """Refuse, before Capture freezes anything, a received cube the selected UC1 cannot take.
+
+        Only its size is checked here (SLIA-044); the band mapping is checked
+        once the cube is written for the run, as before.
+        """
+        samples, lines, _bands = node.GetImageData().GetDimensions()
+        self.uc1Build.assertCubeSizeFits(lines, samples)
 
     # ------------------------------------------------------------------
     # The UC2 blood-vessel map (SLIA-021)
