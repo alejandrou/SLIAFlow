@@ -96,9 +96,15 @@ What exists and what was checked:
   specification, with two cameras connected, how a device path maps to an
   OpenCV device: QCameraInfo's order against DSHOW's numbering, or another
   way. The check covers two cameras of the same model too, after one is
-  unplugged, after their ports are swapped, and after the module is reopened.
+  unplugged and plugged in again, in the same port and in another, after their
+  ports are swapped, and after the module is reopened.
   If no mapping is reliable, the card goes back to the owner before
   implementation.
+- **This check is a gate.** It needs two cameras of the same model on the desk.
+  Implementation of this requirement does not start until each step above has
+  been tried with them and each device path opened its own camera every time.
+  Two different models do not replace it. Without two equal cameras, the card
+  goes back to the owner.
 - The camera is opened only with the backend the mapping was made for. The
   same number is not tried on another backend, so that it cannot open a
   different camera.
@@ -250,7 +256,7 @@ To be written at specification. At least:
    lost during Capture, Disconnect during Capture and the return of a
    previously unplugged camera.
 8. With two cameras connected, including two of the same model after unplug,
-   port swap and reopen, each entry opens its own device.
+   replug, port swap and reopen, each entry opens its own device.
 9. A camera held by another program, or one that sends no frame, is reported
    by name without hanging the panel.
 10. Started with a host nothing answers on, the built application stops the
@@ -317,7 +323,8 @@ LiveView, and the site's network and host.
 - If the refactored app replaces the installed app before IUMA turns
   OpenIGTLink back on, SLIAFlow shows "waiting for the app" for LiveView.
   This is raised with IUMA, not solved here.
-- A second USB camera for the manual test has to be found.
+- Two USB cameras of the same model have to be found, for the gate of
+  requirement 2 and for the manual test.
 
 ## Documentation impact
 

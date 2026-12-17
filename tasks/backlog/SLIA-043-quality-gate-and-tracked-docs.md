@@ -27,6 +27,11 @@ audit of 2026-11-08 and its remediation plan, section 4
 `workspace/audits/SLIAFlow_remediation_plan_2026-11-08.md`; both gitignored).
 It closes findings P-01 to P-05. Facts checked at `8ac3e0a`.
 
+**The plan's card numbers do not apply.** The plan proposed `SLIA-044` to
+`SLIA-053` for its own blocks. Those numbers now belong to other cards (opt_v2,
+the camera source and the separate processes). Corrected here on 2026-12-17: this
+card names the plan's blocks by their subject. None of them has a card yet.
+
 **Order.** This card goes before `SLIA-042`. `SLIA-042` edits four files under
 `docs/development/`, which Git ignores today, so its document changes could not
 be committed. The fast checks also protect every later remediation card.
@@ -40,7 +45,8 @@ be committed. The fast checks also protect every later remediation card.
 - **Decision 7:** the owner left the choice to the agent ("la mejor manera
   posible que tu consideres. seguro y robusto").
   - Headless stays the default.
-  - `SLIA-047` makes skips visible and makes the wrong skips fail.
+  - A later card makes skips visible and makes the wrong skips fail (the
+    plan's test block; it has no card yet).
   - Effective now: any change under `extensions/SLIAFlow/` needs both full runs,
     headless and headful, before the task is reported implemented. This card
     adds that rule to `testing_strategy.md`.
@@ -216,7 +222,7 @@ Every later remediation card compares against it. Record:
   - Exits 0 only when every step passed.
   - If `.venv` is missing, it fails and prints the setup commands.
   - Needs no Slicer.
-  - `SLIA-046` and `SLIA-050` add their own steps.
+  - The plan's script and test-structure blocks add their own steps later.
 - **New `tools/simulators/requirements-dev.txt`:** `ruff==0.15.21`.
   - Dependency policy: Ruff is not a new tool. This pins the version already
     in the `.venv` so that CI and local runs agree.
@@ -271,13 +277,13 @@ Every later remediation card compares against it. Record:
 ## Out of scope
 
 - Making the test runner list skips and fail on the wrong ones: decision 7,
-  points 1-4, in `SLIA-047`.
+  points 1-4, in the plan's test block (no card yet).
 - The `docs/` path in the `SLIAFlow.ui` tooltip, and comments used as a change
-  log (P-06): `SLIA-048`.
+  log (P-06): the plan's constants-and-texts block (no card yet).
 - P-07, the duplication in `AGENTS.md`. It is low severity and needs the
   owner's approval to edit `AGENTS.md`. It can be added at approval.
 - Script tests and the pure-Python module suite inside the fast checks:
-  `SLIA-046` and `SLIA-050`.
+  the plan's script and test-structure blocks (no card yet).
 - Running the Slicer tests in CI, which needs a Slicer build.
 - Dead links inside completed and superseded cards.
 - Restoring any document deleted from `docs/`.
@@ -374,16 +380,21 @@ Every later remediation card compares against it. Record:
     1. stage;
     2. run `git add --renormalize .`;
     3. run `git update-index --chmod=+x scripts/git-hooks/pre-push`;
-    4. check `git ls-files --eol`;
-    5. commit.
+    4. check `git ls-files --eol`, and criterion 2 after staging;
+    5. commit, and check criterion 2 after the commit.
 
 ## Acceptance criteria
 
 1. `workspace/audits/remediation-baseline/` holds the seven baseline items of
    requirement 1. Each records the command, its totals and its exit code.
-2. `git check-ignore -v docs/development/testing_strategy.md` prints nothing and
-   exits 1. `git ls-files --others --exclude-standard docs` lists every file
-   under `docs/`.
+2. Tracking is checked twice:
+   - Before staging: `git check-ignore -v docs/development/testing_strategy.md`
+     prints nothing and exits 1, and `git ls-files --others --exclude-standard
+     docs` lists every file under `docs/`. This shows only that Git can see them.
+   - After staging, with the owner's authorization: `git ls-files docs` lists
+     exactly the files of criterion 3's list, and `git ls-files --others docs`
+     lists none. After the commit, `git ls-tree -r --name-only HEAD docs` gives
+     the same list. The card is not complete before this.
 3. The scan of `docs/` finds no e-mail address, no `C:\Users\` path, no
    credential-like string and no non-text file. The file list with sizes is in
    the completion evidence.
@@ -424,7 +435,7 @@ Every later remediation card compares against it. Record:
 | Acceptance criterion | Verified by | Type |
 | --- | --- | --- |
 | 1 | Listing of `workspace/audits/remediation-baseline/` and its contents | scripted |
-| 2 | `git check-ignore -v ...` (red before: `/docs/` rule, exit 0) and `git ls-files --others --exclude-standard docs` | scripted |
+| 2 | `git check-ignore -v ...` (red before: `/docs/` rule, exit 0) and `git ls-files --others --exclude-standard docs`; after staging and after the commit, `git ls-files docs` and `git ls-tree` against criterion 3's list (needs commit authorization) | scripted |
 | 3 | Scan with the Grep tool over `docs/`; `Get-ChildItem docs -Recurse` for the sizes | scripted |
 | 4 | Link check: every `docs/...md` path in the live files resolved on disk | scripted |
 | 5 | Reading each document against the code; `SLIAFlowTest.test_moduleMetadataAndUi` (its existing `helpText` assertion, line 163); manual step 1 | manual |
@@ -467,7 +478,9 @@ move to after approval and the card records that.
   are the gate.
 - **CI on a hosted runner.** The image changes over time, and the simulator
   tests have timing assumptions (audit S-06). A flaky test shows up as a red
-  run. Record it with the run link; the fix belongs to `SLIA-045`.
+  run. Record it with the run link; the fix belongs to the plan's simulator
+  block, which has no card yet. `SLIA-045` is the camera card and does not cover
+  it.
   - Mitigations: Python 3.10 matches the `.venv` minor version, Ruff is pinned,
     and the actions are pinned to major versions.
 - **The hook adds about a minute to each push.** `git push --no-verify`

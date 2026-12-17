@@ -80,6 +80,12 @@ it.
   `check-captures.py`'s Cube step reports it.
 - The limit is one named constant beside `MAX_PATH_LENGTH` in
   `SLIAFlowUc1Run.py`, with its source.
+- **The limit and the failure check belong to a UC1 build, not to SLIAFlow.**
+  2300 x 2300 was measured on the working build. The parked trial of opt_v2
+  (`SLIA-044`, its branch) ran out of memory at 2160 x 2160 with a 4 GB pool, so
+  this limit would let through cubes that build cannot run. The constant names the
+  build it was measured on, and any other build is refused until it has a measured
+  limit of its own. How a build is recognised is decided at specification.
 - Check at specification: a constant, or a key in `config/local.example.json`,
   since the limit belongs to the GPU rather than to the code; and whether
   `ADR-0006` decision 2 ("any dimensions") needs a note, since this is a
@@ -148,6 +154,8 @@ To be written at specification. At least:
    limit and where it was measured; a received cube is refused the same way;
    `check-captures.py` reports it as a Cube failure.
 5. `build-uc1.ps1` stops with its message when the GPU is below the target.
+6. The limit used is the one measured on the build in use. A build without one is
+   refused, saying so.
 
 ## Test plan
 
@@ -160,6 +168,7 @@ To be written at specification. Proposed:
 | 3 | A test with a fake UC1 process that prints `Cuda Error: out of memory`, once with exit 0 and once with exit 1 | automated |
 | 4 | A test with the limit lowered below a placeholder cube, for a cube on disk and a received cube | automated |
 | 5 | `build-uc1.ps1` with the target set above this GPU's 12.0 | scripted |
+| 6 | A test with a placeholder build that has no measured limit | automated |
 
 ## Manual verification
 

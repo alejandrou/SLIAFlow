@@ -147,6 +147,11 @@ gitignored) and the WP3 monthly meeting minutes of 2026-11-23.
   CUDA error patch is already in use, forward-port it and verify the failure
   path on opt_v2. Use a reproducible failure for the candidate and record
   the measured limit. The current build's 2430 × 2430 case is a reference.
+- **Adopting opt_v2 keeps the guarantees of `SLIA-042`.** opt_v2 does not become
+  the default build until it ends with an error on a failed GPU call
+  (`Cuda Error` and `[POOL] FATAL`), and a cube over the limit measured on
+  opt_v2 is refused before Capture. The working build's limit is not reused. If
+  `SLIA-042` is not done by then, adoption waits for it; the trial does not.
 
 ### 4. `kmeans.bmp`
 
@@ -203,7 +208,8 @@ the build, the outputs or the times.
 - UC1's `main`: its retrained models, the CPU pipeline, the probability planes.
   Using the retrained models on the GPU is a question for BSC first.
 - The `GPU_AMD_APU` and `CPU_optimization` branches.
-- `SLIA-042`'s error exit and size limit.
+- Writing `SLIA-042`'s error exit and size limit for the working build. Carrying
+  them to opt_v2 is in scope (requirement 3b).
 - Any change to IUMA's Acquisition App or to UC2.
 - Model changes, retraining and algorithm redesign. Local patches are
   limited to the compatibility, failure handling and output work above.
@@ -270,6 +276,8 @@ To be written at specification. At least:
    before Capture from disk and from the app.
 9. The FP32 and FP64 trials and the majority-voting variant used in the
    final candidate have documented output and performance comparisons.
+10. Before opt_v2 is the default: `SLIA-042`'s failure and size checks pass on
+    it, with its own measured limit.
 
 ## Test plan
 
@@ -286,6 +294,7 @@ To be written at specification. Proposed:
 | 7 | Manual step 1 | manual |
 | 8 | `check-uc1.py` patch checks and narrow-cube tests on both input paths | scripted, automated |
 | 9 | Side-by-side trial measurements and output checks | scripted |
+| 10 | `SLIA-042`'s tests and `measure-uc1.py sizes`, run on opt_v2 | automated, scripted |
 
 ## Manual verification
 
