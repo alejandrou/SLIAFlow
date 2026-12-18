@@ -45,8 +45,8 @@ All three must be accounted for before reporting the task as implemented.
    .\scripts\development\run-slicer-tests.ps1
    ```
 
-   This is the full headless run. Add the full `-Headful` run when the task
-   touches the layout, the panels or rendering, and run `-Target Build -Headful`
+   This is the full headless run. Add the full `-Headful` run whenever the task
+   changes any file under `extensions/SLIAFlow/`, and run `-Target Build -Headful`
    after a rebuild before manual verification. See "Which runs are needed
    when" in `docs/development/testing_strategy.md`. A `-Test` partial run does
    not count for this check.

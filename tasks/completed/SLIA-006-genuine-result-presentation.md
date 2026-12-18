@@ -287,8 +287,8 @@ card moves to review.
 
 Validation after the review fixes:
 
-- `.\scripts\developmentun-python-quality.ps1` - PASS, exit code `0`.
-- `.\scripts\developmentun-slicer-tests.ps1` - PASS, exit code `0`;
+- `.\scripts\development\run-python-quality.ps1` - PASS, exit code `0`.
+- `.\scripts\development\run-slicer-tests.ps1` - PASS, exit code `0`;
   `Ran 18 tests`, `OK`.
 - Fail-first evidence for the review fixes, collected by reverting each fix in
   place and re-running the suite: `test_resultPresentationForSupportedMapTypes`

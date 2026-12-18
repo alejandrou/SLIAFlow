@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs the fast checks before every push and stops the push if one fails.
+# Activate it once per clone: git config core.hooksPath scripts/git-hooks
+# It checks the files on disk, which can differ from the commits being pushed;
+# the GitHub run checks those.
+# Git starts hooks at the root of the working tree and sends the refs on stdin,
+# which the checks do not read.
+script=scripts/development/run-fast-checks.ps1
+
+if command -v pwsh >/dev/null 2>&1; then
+    exec pwsh -NoProfile -File "$script" </dev/null
+fi
+exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$script" </dev/null

@@ -1,0 +1,4 @@
+# Text files are stored with LF; the working tree follows core.autocrlf.
+* text=auto
+# Git's sh runs the hooks: they keep LF in the working tree too.
+scripts/git-hooks/* text eol=lf

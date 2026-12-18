@@ -1,8 +1,8 @@
 ---
 id: SLIA-043
 title: Quality gate - docs tracked again, Ruff on every Python file, fast checks before push and in CI, line endings fixed
-status: backlog
-branch:
+status: completed
+branch: feature/SLIA-043-quality-gate-and-tracked-docs
 priority: high
 depends_on:
 required_skills: []
@@ -68,6 +68,20 @@ be committed. The fast checks also protect every later remediation card.
   these files are local and not versioned."
 - A scan on 2026-11-09 found no e-mail address, no `C:\Users\` path and no
   credential-like string in `docs/`.
+
+**Rechecked at activation, 2026-12-17, at `7f21424`.** `docs/` still holds 24
+files, but 16 now match `598663c`, not 21. The eight that differ are the three above
+and:
+- `uc1_changes.md`, `uc1_local_build.md`, `uc1_performance.md` and
+  `capture_compatibility.md`, edited on 2026-12-10 by the parked `SLIA-044`. They
+  describe the opt_v2 candidate (`build-uc1.ps1 -Candidate opt_v2`), which is
+  only on that task's branch and not on `main`;
+- `docs/hardware/acquisition_app_and_hardware.md`, edited on 2026-12-11.
+
+The opt_v2 text is taken out of those four documents (requirement 2), so that
+`main` does not document a build it does not have. While `docs/` is
+untracked these files exist only on this disk, so a copy taken before any change
+is kept in `workspace/audits/remediation-baseline/docs-before/`.
 
 **Dead links.** Among the live documents (everything except the completed and
 superseded cards), only one `docs/` path points nowhere:
@@ -144,17 +158,26 @@ Every later remediation card compares against it. Record:
 - Before anything is staged, repeat the scan. Every file under `docs/` must be:
   - a text file;
   - free of e-mail addresses, `C:\Users\` paths, credential-like strings and
-    patient identifiers.
+    anything that identifies a patient: name, date of birth, hospital record
+    number, image. Capture IDs (`S-N-PPP-CC`) are allowed, because `ADR-0004`
+    decision 7 and `ADR-0006` decisions 3-5 name captures by ID. PPP is IUMA's
+    patient number, so the owner confirms, when authorizing the commit, that it
+    cannot be traced to a person outside IUMA. The repository is public.
 
   List the files and their sizes for the owner. Staging follows only when the
   owner authorizes the commit.
+- The opt_v2 text of the parked `SLIA-044` is taken out of `uc1_changes.md`,
+  `uc1_local_build.md`, `uc1_performance.md` and `capture_compatibility.md`, which
+  go back to `598663c`. The text is kept for `SLIA-044` in
+  `workspace/audits/remediation-baseline/slia-044-docs.patch`.
 - `project_structure.md`: replace the sentence saying `docs/` is not versioned
   with one saying it is.
 - `ADR-0001`, line 53: after the path, add "(removed; last version in commit
   `598663c`)". The text changes; the decision does not.
 - No live document may cite a `docs/` file that does not exist. The exceptions
   are the completed and superseded cards, which are historical records, and
-  the files that `SLIA-009` and `SLIA-041` will create.
+  the files that backlog cards will create: those of `SLIA-009`, `SLIA-041`
+  (also cited by `SLIA-053`) and `SLIA-046` (also cited by `SLIA-051`).
 
 ### 3. Documents describe the current code
 
@@ -313,6 +336,15 @@ Every later remediation card compares against it. Record:
 - `docs/development/testing_strategy.md`
 - `docs/development/project_structure.md`
 - `docs/development/coding_standards.md` (the Ruff paragraph only)
+- Added on 2026-12-17, after the review the owner passed on:
+  - `docs/development/uc1_changes.md`, `uc1_local_build.md`, `uc1_performance.md`,
+    `capture_compatibility.md` (only to take the opt_v2 text out)
+  - `.ai/workflows/implementation-workflow.md` (the headful rule only)
+  - `tasks/backlog/SLIA-054-stand-in-readiness-check.md` (new card)
+- Added on 2026-12-18, after the second review:
+  - `docs/development/uc1_demo_runbook.md` (step 1 only: prerequisites and the
+    first configure)
+  - `tasks/backlog/SLIA-055-simulator-runner-rejects-empty-runs.md` (new card)
 - `docs/architecture/decisions/ADR-0001-overlay-result-on-cube-derived-rgb.md`
   (line 53 only)
 - `tasks/completed/SLIA-006-genuine-result-presentation.md` (lines 290-291 and
@@ -399,7 +431,7 @@ Every later remediation card compares against it. Record:
    credential-like string and no non-text file. The file list with sizes is in
    the completion evidence.
 4. No live document cites a `docs/` file that does not exist, apart from the
-   two files the `SLIA-009` and `SLIA-041` cards will create. `ADR-0001`
+   files that `SLIA-009`, `SLIA-041` and `SLIA-046` will create. `ADR-0001`
    line 53 names the commit that last held `WP5_MS5_DEMO_PLAN.md`.
 5. The documents named in requirement 3 match the code:
    - *Test location* names `SLIAFlowLib/SLIAFlowTest.py`;
@@ -461,11 +493,11 @@ Tests to add or change, and how each one will be shown to fail first:
 
 | # | Action | Expected observation | Result |
 | --- | --- | --- | --- |
-| 1 | Run `build\SLIAFlow\SlicerWithSLIAFlow.exe`, open SLIAFlow, expand *Help & Acknowledgement* | The help text names UC1, UC2, a recorded IUMA capture or the app's cube, and says the module is non-clinical |  |
-| 2 | In a new PowerShell console, follow `README_SLIAFlow_Build.md` from the build section to the tests, typing each command as written | Every command runs as written from the repository root; none needs a path the README does not give |  |
-| 3 | Owner: run `git config core.hooksPath scripts/git-hooks`, then push the task branch when authorized | Before the push leaves, the console shows the fast checks running both steps; the push goes ahead only after they pass |  |
-| 4 | Owner: on GitHub, open *Actions* for the pushed branch | The `fast-checks` run is green, and its log shows Ruff on three targets and the simulator tests |  |
-| 5 | On GitHub, open `docs/architecture/decisions/` on the pushed branch | The seven ADRs are there |  |
+| 1 | Run `build\SLIAFlow\SlicerWithSLIAFlow.exe`, open SLIAFlow, expand *Help & Acknowledgement* | The help text names UC1, UC2, a recorded IUMA capture or the app's cube, and says the module is non-clinical | 2026-12-18, owner: done, all as expected |
+| 2 | In a new PowerShell console, follow `README_SLIAFlow_Build.md` from the build section to the tests, typing each command as written | Every command runs as written from the repository root; none needs a path the README does not give | 2026-12-18, owner: done, all as expected |
+| 3 | Owner: run `git config core.hooksPath scripts/git-hooks`, then push the task branch when authorized | Before the push leaves, the console shows the fast checks running both steps; the push goes ahead only after they pass | 2026-12-18, run by Claude with the owner's permission: `core.hooksPath` set, push of `3dbbc07`. Before the push left, the console showed `passed  Python quality (0.4 s)`, `passed  Simulator tests (49.9 s)`, `Fast checks passed.`, then `[new branch]` (`push-1.txt`) |
+| 4 | Owner: on GitHub, open *Actions* for the pushed branch | The `fast-checks` run is green, and its log shows Ruff on three targets and the simulator tests | 2026-12-18, read with `gh`: run 50269109750 (https://github.com/alejandrou/SLIAFlow/actions/runs/50269109750), `success`; log shows 15, 6 and 11 files checked, 32 Python files, `Ran 64 tests`, `Fast checks passed.` (`ci-run.txt`) |
+| 5 | On GitHub, open `docs/architecture/decisions/` on the pushed branch | The seven ADRs are there | 2026-12-18, read with `gh api` on the pushed branch: `ADR-0001` to `ADR-0007` and `.gitkeep` |
 
 Steps 3-5 need a push. If the owner prefers not to push before review, they
 move to after approval and the card records that.
@@ -473,9 +505,16 @@ move to after approval and the card records that.
 ## Risks
 
 - **Publishing `docs/`.** Pushing makes `docs/` visible to whoever can see the
-  repository. The 21 unchanged files are already in its history; the three
-  changed ones are new content. The scan and the owner's commit authorization
-  are the gate.
+  repository, which is public. Rechecked on 2026-12-18: 24 files, 241,134 bytes;
+  16 are identical to `598663c` once line endings are normalized, and they are
+  already in its history. Eight differ and are new content:
+  - five changed by this card: `ADR-0001`, `coding_standards.md`,
+    `project_structure.md`, `testing_strategy.md` and `uc1_demo_runbook.md`;
+  - three that already differed before it: `SLIAFLOW_IMPLEMENTATION_ROADMAP.md`,
+    `SLIAFLOW_UC1_IMAGE_CONTRACT.md` and `acquisition_app_and_hardware.md`, whose
+    section 9 holds IUMA's calibration reply of 2026-12-11.
+  - No capture ID is new: all 16 are already in `main`'s history. The scan and
+    the owner's commit authorization are the gate.
 - **CI on a hosted runner.** The image changes over time, and the simulator
   tests have timing assumptions (audit S-06). A flaky test shows up as a red
   run. Record it with the run link; the fix belongs to the plan's simulator
@@ -504,9 +543,145 @@ move to after approval and the card records that.
 - `coding_standards.md`
 - `tools/simulators/README.md`
 - `ADR-0001`, line 53
+- `uc1_demo_runbook.md`, step 1
 
 ## Completion evidence
 
+Implementation and automated checks, 2026-12-17, branch
+`feature/SLIA-043-quality-gate-and-tracked-docs`, from `7f21424`. Nothing staged
+or committed. Logs are in `workspace/audits/remediation-baseline/` (gitignored).
+
+### Acceptance criteria
+
+| AC | State | Evidence |
+| --- | --- | --- |
+| 1 | met | `ruff.txt`, `slicer-headless.txt`, `slicer-headful.txt`, `simulators.txt`, `check-uc1.txt`, `check-uc2.txt`, `check-captures.txt`, `metrics-2026-12-17.json`, `test-names.txt` |
+| 2 | met | `git check-ignore -v docs/development/testing_strategy.md` prints nothing, exit 1 (before: `.gitignore:12:/docs/`, exit 0). After the commit (2026-12-18), `git ls-tree -r --name-only HEAD docs` lists the same 24 files as the disk, the seven ADRs included |
+| 3 | met | No e-mail, `C:\Users\` path, credential-like string or non-text file. 24 files, listed with sizes in `docs-files.txt`. 16 capture IDs, allowed by `ADR-0004` and `ADR-0006`, all already in `main`'s history on the public repository. The owner confirmed on 2026-12-18 that nobody outside IUMA can trace the patient numbers to a person |
+| 4 | met | `ADR-0001` line 53 names `598663c`. The only other missing files are the ones `SLIA-009`, `SLIA-041` and `SLIA-046` will create |
+| 5 | met | Texts changed as required; `test_moduleMetadataAndUi` passes |
+| 6 | met | `testing_strategy.md`, *Which runs are needed when* |
+| 7 | met | Clean: three targets (15, 6 and 11 files), coverage 32 of 32, exit 0. A probe in `extensions/SLIAFlow/` and one in `tools/`: exit 1, file named. A probe in `scripts/development/`: `F401`, exit 1. Both required probes gave exit 0 before the change (`red-evidence.txt`, `green-quality.txt`) |
+| 8 | met | Clean: both steps passed (0.4 s, 49.8 s), exit 0. Lint probe: stopped at `Python quality`, exit 1, simulator tests not started. Without `.venv`: setup commands printed, exit 1 |
+| 9 | met | Git's `sh`: exit 0 clean (64 tests run), exit 1 with the lint probe, the latter also with `pwsh` off `PATH` (Windows PowerShell) |
+| 10 | met | Run 50269109750 on the pushed branch, `success`: Ruff on three targets, 32 Python files, 64 simulator tests (manual step 4) |
+| 11 | met | `SLIA-006` holds no lone CR, and no CR at all in the commit. `git ls-files --eol`: every text file `i/lf`; the hook `i/lf w/lf attr/text eol=lf`, mode `100755`. The only exceptions are the two `uc2-patches/*.patch` files, which an attribute set before this card marks `-text`, so Git stores them as they are |
+| 12 | met, with intermittent failures | Below |
+
+### Commands and results
+
+| Command | Baseline | After |
+| --- | --- | --- |
+| `run-python-quality.ps1` | exit 0 | exit 0 |
+| `tools/simulators/tests/run_tests.py` | 64 tests, OK, 50 s, 19 `ERROR:root`, 19 `Traceback`, exit 0 | 64 tests, OK, exit 0 |
+| `run-slicer-tests.ps1` | run 1: 164 tests, 1 failure, exit 1; run 2: 164, OK (skipped=18), exit 0 | 164, OK (skipped=18), exit 0; same names and skips |
+| `run-slicer-tests.ps1 -Headful` | 164, OK (skipped=1), exit 0 | 164, OK (skipped=1), exit 0; same names |
+| `build-sliaflow.ps1` | not run | exit 0, "The build tree matches the working tree." |
+| `run-slicer-tests.ps1 -Target Build -Headful` | not run | run 1: 1 failure, exit 1; run 2: 2 failures, exit 1; run 3: 164, OK (skipped=1), exit 0 |
+| `check-uc1.py`, `check-uc2.py`, `check-captures.py` | PASS, exit 0 each | not repeated: nothing they use changed |
+
+**Intermittent failures.** Four different tests failed, each once, all waiting for
+the stand-in for IUMA's app on `127.0.0.1`:
+`test_appLiveViewFromTheStandInReachesTheLivePane` (baseline run 1, before any
+change to the module), `test_connectionsCloseOnEveryPath`,
+`test_igtModulesShowTheConnectors` and
+`test_receivedCubeFromTheStandInInBothHeaderVersions` (built runs 1 and 2). The
+first and second passed in three of three runs on their own. The first is also
+recorded as intermittent in `SLIA-044`. This card changes only `helpText` and the
+homepage URL in the module. The likely cause is a defect in the test fixture, found
+by the review: see *Review findings*, 1, and `SLIA-054`.
+
+**Runs after the review fixes, 2026-12-17** (`review-*.txt`):
+
+| Command | Result |
+| --- | --- |
+| `sh scripts/git-hooks/pre-push` (runs `run-fast-checks.ps1`) | both steps passed, 64 tests, exit 0 |
+| `run-python-quality.ps1` with another version in the pin | refused, naming both versions, exit 1 |
+| `run-slicer-tests.ps1` | 164, OK (skipped=18), exit 0 |
+| `run-slicer-tests.ps1 -Headful` | 164, OK (skipped=1), exit 0 |
+| `build-sliaflow.ps1` | exit 0, "The build tree matches the working tree." |
+| `run-slicer-tests.ps1 -Target Build -Headful` | run 1: 1 failure (`test_connectTakesOverAConnectorStartedInOpenIGTLinkIF`, nothing received from the stand-in), exit 1; run 2: 164, OK (skipped=1), exit 0 |
+
+**Runs after the second review, 2026-12-18** (`review2-*.txt`). Only
+`run-python-quality.ps1`, one document and the cards changed, so no Slicer run was
+repeated.
+
+| Command | Result |
+| --- | --- |
+| `run-python-quality.ps1` | 32 files, coverage OK, exit 0 |
+| The same with `probe.PY` and `probe.pyw` added | 34 files, both named, exit 1 (PowerShell 7 and Windows PowerShell) |
+| `sh scripts/git-hooks/pre-push` | both steps passed, 64 tests, exit 0 |
+| `docs/` scan | 24 files, 241,134 bytes, no hit; `docs-files.txt` regenerated |
+| `git diff --check` | exit 0; nothing staged |
+
+### Deviations and findings
+
+- **`scripts/development/ruff.toml` also sets `src = ["../.."]`.** The card's check
+  used `--isolated`. With a `ruff.toml` in the folder, Ruff treats `uc_oracles` as
+  first-party and reports `I001` in `check-captures.py`, `check-uc1.py` and
+  `check-uc2.py`, which are not in *Files allowed*. The setting keeps the grouping
+  they already have.
+- **`build-sliaflow.ps1 -Configure` is not enough the first time.** On an empty build
+  tree it exits 0 with `SlicerOpenIGTLink_DIR-NOTFOUND`, so that build has no
+  Connections. Checked in a scratch build tree. The build README gives the first
+  configure command, also checked there. Fixing the script is a follow-up.
+- **Added to the card's text:** `permissions: contents: read` and a 20-minute limit
+  in the workflow.
+
 ## Review findings
 
+Review passed on by the owner, 2026-12-17. Each finding was checked against the
+code first; all were confirmed.
+
+1. **The test fixture takes a failed stand-in start for a success.** "al**ready**
+   being served" holds `ready`. Reproduced on each of the three ports, and seen once
+   in 60 ordinary starts.
+   - **Follow-up: `SLIA-054`.** It changes `SLIAFlowTest.py`, outside this card.
+2. **Capture IDs against "free of patient identifiers".**
+   - **Addressed:** requirement 2 says what counts as an identifier and allows
+     capture IDs, as the accepted ADRs do. The owner confirmed on 2026-12-18
+     that nobody outside IUMA can trace the patient numbers to a person.
+3. **The help text promised runs on any received cube.**
+   - **Addressed:** it asks for a compatible calibrated float32 cube, and says raw
+     cubes are displayed but not processed.
+4. **Four documents described the opt_v2 build, which is not on this branch.**
+   - **Addressed:** they are back to `598663c`. `slia-044-docs.patch` puts the text
+     back exactly (checked). Branch `SLIA-044` needs it applied when it resumes.
+5. **Gaps for a new checkout.**
+   - **Addressed:** the build README covers the saved UC1 run, what Reload does not
+     refresh, and the first configure; `testing_strategy.md` agrees on the last two.
+6. **Smaller points.**
+   - **Addressed:** the hook's limit is documented; the Ruff version is checked
+     against the pin; `py -3.10` everywhere; `implementation-workflow.md` has the new
+     headful rule; criterion 4 names the planned files.
+   - **Not done:** permanent tests of the quality scripts. This card puts script
+     tests out of scope, for the remediation plan's script block. The probes above
+     cover them once.
+
+Second review passed on by the owner, 2026-12-18. No regression found in the
+module. Each new finding was checked first; all were confirmed.
+
+7. **The simulator step passes when no test ran, or when every test was
+   skipped.** `run_tests.py` returns `wasSuccessful()`, which is true for both.
+   - **Follow-up: `SLIA-055`.** It changes `run_tests.py`, outside this card.
+8. **The Ruff coverage check missed `probe.PY` and `.pyw` files.** The Git pattern
+   `*.py` is case-sensitive.
+   - **Addressed:** the pattern is now `:(icase)*.py` and `:(icase)*.pyw`. Ruff
+     discovers neither kind, so the check reports them and asks for a rename to
+     `.py`: neither is supported here. Clean run: 32 files, exit 0. With
+     `scripts/development/probe.PY` and `tools/probe.pyw`: 34 files, both named,
+     exit 1, in PowerShell 7 and Windows PowerShell; probes removed
+     (`review2-quality-*.txt`).
+9. **The publication risk still gave the counts from 2026-11-09.**
+   - **Addressed:** *Risks* gives the counts rechecked on 2026-12-18; the
+     reviewer's 17 identical and 7 different were confirmed before the runbook
+     change.
+10. **The UC1 runbook sent a new machine straight to `build-sliaflow.ps1`.**
+    - **Addressed:** step 1 names the build README's prerequisites and its first
+      configure.
+
 ## Human approval
+
+*Approved by the project owner on 2026-12-18 after manual steps 1 and 2 ("all
+fine"): close SLIA-043, integrate it into `main` and push `main`.* Independent
+review: two rounds passed on by the owner, see *Review findings*.

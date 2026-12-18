@@ -1,0 +1,2 @@
+# The lint gate, pinned so that CI and local runs agree. Not needed at run time.
+ruff==0.15.21

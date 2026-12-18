@@ -16,7 +16,9 @@ Windows build, test, and launch procedure.
 
 Since `SLIA-027` (`docs/architecture/decisions/ADR-0003-integrated-capture-and-uc1-in-slicer.md`)
 the built launcher `build\SLIAFlow\SlicerWithSLIAFlow.exe` runs the whole
-workflow by itself. No console, Python service or OpenIGTLink link is involved.
+workflow by itself. The Capture workflow itself needs no console or Python
+service. The optional Connections section receives frames and cubes from IUMA's
+acquisition app over OpenIGTLink.
 
 1. Build the UC1 binaries once: `scripts\development\build-uc1.ps1`. It applies
    the versioned UC1 patches recorded in `docs\development\uc1_changes.md`.

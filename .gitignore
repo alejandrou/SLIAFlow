@@ -9,7 +9,6 @@
 /input/
 .vscode/
 CLAUDE.md
-/docs/
 
 # Common generated artifacts
 *.pyc

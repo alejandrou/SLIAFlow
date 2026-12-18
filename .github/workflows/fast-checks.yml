@@ -1,0 +1,24 @@
+name: fast-checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  fast-checks:
+    # The scripts are PowerShell, and five transport tests read the Windows TCP table.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Create the repository virtual environment
+        run: python -m venv .venv
+      - name: Install the pinned dependencies
+        run: .venv\Scripts\python.exe -m pip install -r tools/simulators/requirements.txt -r tools/simulators/requirements-dev.txt
+      - name: Run the fast checks
+        shell: pwsh
+        run: .\scripts\development\run-fast-checks.ps1

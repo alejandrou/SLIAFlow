@@ -35,8 +35,8 @@ The code reuses the repository-root `.venv` (Python 3.10.11). There is
 deliberately no second virtual environment.
 
 ```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r tools\simulators\requirements.txt
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r tools\simulators\requirements.txt -r tools\simulators\requirements-dev.txt
 ```
 
 `crcmod` 1.7 publishes no Windows wheel, so pip fetches the sdist and compiles
