@@ -3,6 +3,8 @@ import datetime
 import importlib
 import io
 import os
+import subprocess
+import threading
 import time
 import types
 import unittest
@@ -86,6 +88,43 @@ def runCommandLineTests(module, testCaseClass, fragments) -> bool:
     if partialRun:
         print(partialRun, flush=True)
     return result.wasSuccessful()
+
+
+class VenvProcess:
+    """A process of the repository .venv Python that a test started, and its output so far."""
+
+    def __init__(self, process, description: str) -> None:
+        self.process = process
+        self.description = description
+        self.lines = []
+        self.ready = False
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        for line in self.process.stdout:
+            self.lines.append(line)
+
+    def printed(self, wholeLine: str) -> bool:
+        return any(line.rstrip("\r\n") == wholeLine for line in list(self.lines))
+
+    def report(self) -> str:
+        """Whether the process still runs or how it ended, then its whole output."""
+        exitCode = self.process.poll()
+        if exitCode is None:
+            state = "is still running"
+        else:
+            # The last lines may still be on their way to the reader.
+            self._reader.join(timeout=5)
+            state = f"has ended with exit code {exitCode}"
+        output = "".join(self.lines) or "(no output)\n"
+        return f"{self.description} {state}. Its output:\n{output}"
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+        self.process.wait(timeout=10)
+        self._reader.join(timeout=5)
 
 
 class SLIAFlowTest(ScriptedLoadableModuleTest):
@@ -3752,6 +3791,11 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
     IGTL_STATE_OFF, IGTL_STATE_WAITING, IGTL_STATE_CONNECTED = 0, 1, 2
     IGTL_TYPE_CLIENT = 2
     CONNECTION_TIMEOUT_SEC = 20.0
+    # What the stand-in prints once its three ports are open (iuma_app_standin.main).
+    STAND_IN_READY_LINE = "[stand-in] ready. Press Ctrl+C to stop."
+    # Its refusal of a port another socket listens on (igtl_transport.portInUseMessage).
+    STAND_IN_PORT_TAKEN = "is already being served by"
+    STAND_IN_START_ATTEMPTS = 3
 
     def _connectionsModule(self):
         return self._helperModule("SLIAFlowConnections")
@@ -4001,12 +4045,13 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             return base
         raise AssertionError("No three consecutive free local ports were found.")
 
-    @contextlib.contextmanager
-    def _runningVenvPython(self, arguments, description):
-        """A process of the repository .venv Python, from once it printed "ready" to the block's end."""
-        import subprocess
-        import threading
+    def _startVenvPython(self, arguments, description, readyLine) -> VenvProcess:
+        """Start the repository .venv Python and wait until it is ready, has ended, or times out.
 
+        Ready means it printed `readyLine` as a whole line and still runs. The
+        result says which in `ready`; a start that is not ready does not fail
+        here, so that the caller can report it or start again.
+        """
         uc1Run = self._helperModule("SLIAFlowUc1Run")
         root = uc1Run.findRepositoryRoot(Path(__file__))
         python = root / ".venv" / "Scripts" / "python.exe"
@@ -4017,23 +4062,31 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         environment = {key: value for key, value in os.environ.items()
                        if not key.upper().startswith("PYTHON")}
         environment["PYTHONUNBUFFERED"] = "1"
-        process = subprocess.Popen(
+        started = VenvProcess(subprocess.Popen(
             [str(python)] + arguments, cwd=str(root / "tools" / "simulators"),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        output = []
-        reader = threading.Thread(target=lambda: output.extend(process.stdout), daemon=True)
-        reader.start()
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)), description)
+        deadline = time.monotonic() + self.CONNECTION_TIMEOUT_SEC
+        while started.process.poll() is None and time.monotonic() < deadline:
+            if started.printed(readyLine):
+                # Printed, and still running when it was seen.
+                started.ready = started.process.poll() is None
+                break
+            time.sleep(0.05)
+        return started
+
+    @contextlib.contextmanager
+    def _reportingVenvPython(self, started: VenvProcess):
+        """Stop `started` after the block; a failure in the block also shows its state and output."""
         try:
-            deadline = time.monotonic() + self.CONNECTION_TIMEOUT_SEC
-            while not any("ready" in line for line in output):
-                if process.poll() is not None or time.monotonic() > deadline:
-                    self.fail(f"{description} did not start:\n" + "".join(output))
-                time.sleep(0.05)
-            yield output
+            yield started
+        except AssertionError as failure:
+            # The same exception and traceback, with the process's side added.
+            message = str(failure.args[0]) if failure.args else ""
+            failure.args = (f"{message}\n\n{started.report()}",)
+            raise
         finally:
-            process.terminate()
-            process.wait(timeout=10)
+            started.stop()
 
     def _writeFixtureRawCube(self, folder: Path, *, bands=5, samples=4, lines=3):
         """A placeholder uint16 cube laid out like the raw cube the app sends today."""
@@ -4058,6 +4111,9 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         `appHeader` sends HsCube exactly as the app does (SLIA-036), `raw` a
         uint16 cube, and `basePort` reuses a port pair a test already knows.
         `samples` and `lines` size a calibrated cube.
+
+        Ports this fixture chose can be taken by another process before the
+        stand-in opens them; it then starts again on other ports, and says so.
         """
         with self._fixtureDirectory() as folder:
             if raw:
@@ -4066,16 +4122,190 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                 header, values = self._writeFixtureCalibratedCube(
                     folder / "cube", wavelengths=self.LCTF_WAVELENGTHS_NM[:bands],
                     samples=samples, lines=lines)
-            basePort = self._freeBasePort() if basePort is None else basePort
-            arguments = ["-m", "stratum_sim.iuma_app_standin", "--cube", str(header),
-                         "--base-port", str(basePort), "--frame-rate", str(frameRate),
-                         "--band-interval", str(bandInterval), "--cube-interval", "600"]
+            options = ["--frame-rate", str(frameRate), "--band-interval", str(bandInterval),
+                       "--cube-interval", "600"]
             if dropBands:
-                arguments += ["--drop-bands", dropBands]
+                options += ["--drop-bands", dropBands]
             if appHeader:
-                arguments.append("--app-header")
-            with self._runningVenvPython(arguments, "The stand-in") as output:
-                yield {"basePort": basePort, "values": values, "output": output}
+                options.append("--app-header")
+            retries = []
+            attempts = self.STAND_IN_START_ATTEMPTS if basePort is None else 1
+            for attempt in range(1, attempts + 1):
+                port = self._freeBasePort() if basePort is None else basePort
+                started = self._startVenvPython(
+                    ["-m", "stratum_sim.iuma_app_standin", "--cube", str(header),
+                     "--base-port", str(port)] + options,
+                    "The stand-in", self.STAND_IN_READY_LINE)
+                if started.ready:
+                    break
+                # Before stop(), which would end a stand-in still starting.
+                timedOut = started.process.poll() is None
+                report = started.report()
+                started.stop()
+                portTaken = (not timedOut and started.process.returncode == 1
+                             and self.STAND_IN_PORT_TAKEN in "".join(started.lines))
+                if not (portTaken and attempt < attempts):
+                    within = f" within {self.CONNECTION_TIMEOUT_SEC:g} s" if timedOut else ""
+                    self.fail(f"The stand-in did not start on 127.0.0.1:{port} to {port + 2}"
+                              f"{within}.\n{report}")
+                retry = (f"The stand-in could not open 127.0.0.1:{port} to {port + 2}: one was "
+                         "taken after this test found them free. Starting it again on other "
+                         f"ports ({attempt + 1} of {attempts}).\n{report}")
+                print(retry, flush=True)
+                retries.append(retry)
+            with self._reportingVenvPython(started):
+                yield {"basePort": port, "values": values, "output": started.lines,
+                       "retries": retries, "process": started}
+
+    def test_standInStartReportsATakenPort(self) -> None:
+        """SLIA-054: a stand-in that could not open its ports never counts as started.
+
+        Its refusal says "already being served", which holds "ready".
+        """
+        import socket
+
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            holder.listen(1)
+            taken = holder.getsockname()[1]
+            refusal = f"127.0.0.1:{taken} {self.STAND_IN_PORT_TAKEN}"
+
+            with self.subTest(port="passed by the test"):
+                began = time.monotonic()
+                with self.assertRaises(AssertionError) as caught, self._runningStandIn(
+                        basePort=taken):
+                    pass
+                self.assertLess(time.monotonic() - began, self.CONNECTION_TIMEOUT_SEC / 2)
+                message = str(caught.exception)
+                self.assertIn(refusal, message)
+                self.assertIn("has ended with exit code 1", message)
+                self.assertNotIn(self.STAND_IN_READY_LINE, message)
+
+            with self.subTest(port="chosen by the fixture"):
+                choices = [taken]
+
+                def freeBasePort():
+                    return choices.pop() if choices else type(self)._freeBasePort()
+
+                self._freeBasePort = freeBasePort
+                printed = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(printed), self._runningStandIn() as standIn:
+                        # Other processes may take a later choice too; only the
+                        # first retry is this test's own.
+                        retries = "\n".join(standIn["retries"]) or "(no retry)"
+                        self.assertNotEqual(standIn["basePort"], taken, retries)
+                        self.assertGreaterEqual(len(standIn["retries"]), 1, retries)
+                        retry = standIn["retries"][0]
+                        self.assertIn(refusal, retry, retries)
+                        self.assertIn(f"(2 of {self.STAND_IN_START_ATTEMPTS})", retry, retries)
+                        self.assertIn(self.STAND_IN_READY_LINE + "\n", "".join(standIn["output"]),
+                                      retries)
+                finally:
+                    del self._freeBasePort
+                self.assertIn(retry, printed.getvalue())
+
+            with self.subTest(port="taken at every start"):
+                choices = []
+
+                def alwaysTaken():
+                    choices.append(taken)
+                    return taken
+
+                self._freeBasePort = alwaysTaken
+                printed = io.StringIO()
+                try:
+                    with self.assertRaises(AssertionError) as caught, contextlib.redirect_stdout(
+                            printed), self._runningStandIn():
+                        pass
+                finally:
+                    del self._freeBasePort
+                attempts = self.STAND_IN_START_ATTEMPTS
+                retries = printed.getvalue() or "(no retry)"
+                message = str(caught.exception)
+                self.assertEqual(len(choices), attempts, retries)
+                for attempt in range(2, attempts + 1):
+                    self.assertIn(f"({attempt} of {attempts})", retries, retries)
+                self.assertEqual(retries.count(refusal), attempts - 1, retries)
+                self.assertTrue(message.startswith(
+                    f"The stand-in did not start on 127.0.0.1:{taken} to {taken + 2}.\n"), message)
+                self.assertIn(refusal, message)
+                self.assertIn("has ended with exit code 1", message)
+
+    def test_helperFailureShowsItsOutput(self) -> None:
+        """SLIA-054: a failure while a helper process runs shows its state and its output.
+
+        The helper ends only once the test creates its release file, so a test
+        that sees the ready line late still finds the helper running.
+        """
+        readyLine = "[helper] ready"
+        script = (f"import os, sys, time\nprint({readyLine!r})\n"
+                  "while not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)\n"
+                  "print('the helper ends here')\nsys.exit(3)\n")
+        for released, state in ((False, "is still running"),
+                                (True, "has ended with exit code 3")):
+            with self.subTest(state=state), self._fixtureDirectory() as folder:
+                release = folder / "release"
+                started = self._startVenvPython(["-c", script, str(release)], "The helper",
+                                                readyLine)
+                try:
+                    self.assertTrue(started.ready, started.report())
+                    with self.assertRaises(AssertionError) as caught, self._reportingVenvPython(
+                            started):
+                        if released:
+                            release.touch()
+                            started.process.wait(timeout=self.CONNECTION_TIMEOUT_SEC)
+                        self.fail("Timed out waiting for the helper's message.")
+                finally:
+                    started.stop()
+                message = str(caught.exception)
+                self.assertTrue(message.startswith("Timed out waiting for the helper's message."),
+                                message)
+                self.assertIn(f"The helper {state}. Its output:\n{readyLine}\n", message)
+                self.assertEqual("the helper ends here" in message, released, message)
+
+    def test_standInStartReportsATimeout(self) -> None:
+        """SLIA-054: a stand-in that runs but never gets ready fails its start, and is stopped.
+
+        A helper takes the stand-in's place: it prints a known line, then
+        stalls without ever printing the ready line.
+        """
+        diagnostic = "[stand-in] a known line before stalling"
+        stalling = (f"import time\nprint({diagnostic!r})\n"
+                    "while True:\n    time.sleep(0.05)\n")
+        self.CONNECTION_TIMEOUT_SEC = 5.0
+        startedOnes, reports = [], []
+
+        def startVenvPython(arguments, description, readyLine):
+            started = type(self)._startVenvPython(self, ["-c", stalling], description, readyLine)
+            # Stopped even if the fixture no longer stops it; the check below
+            # runs first, so the fixture still has to.
+            self.addCleanup(started.stop)
+            report = started.report
+
+            def recordedReport():
+                reports.append(report())
+                return reports[-1]
+
+            started.report = recordedReport
+            startedOnes.append(started)
+            return started
+
+        self._startVenvPython = startVenvPython
+        try:
+            with self.assertRaises(AssertionError) as caught, self._runningStandIn():
+                pass
+        finally:
+            del self._startVenvPython, self.CONNECTION_TIMEOUT_SEC
+        message = str(caught.exception)
+        self.assertEqual(len(startedOnes), 1, "A start that timed out was tried again.")
+        self.assertIsNotNone(startedOnes[0].process.poll(), "The stand-in was left running.")
+        self.assertTrue(message.startswith("The stand-in did not start on 127.0.0.1:"), message)
+        self.assertIn(" within 5 s.\n", message)
+        self.assertIn(f"Its output:\n{diagnostic}\n", message)
+        self.assertEqual(len(reports), 1)
+        self.assertIn("The stand-in is still running. Its output:\n", reports[0])
+        self.assertTrue(message.endswith(reports[0]), message)
 
     @contextlib.contextmanager
     def _connectionSettings(self, widget, **values):
@@ -4280,37 +4510,40 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         simulated mark included, may carry over to it.
         """
         _, widget = self._moduleRepresentationAndWidget()
-        standInRun = self._runningStandIn()
-        standIn = standInRun.__enter__()
-        try:
-            basePort = standIn["basePort"]
-            with self._connectionSettings(widget, **self._standInSettings(
-                    standIn, liveViewPort=0, stereoPort=0)):
+        # The connection settings outlive the first sender; a failure while
+        # it runs still passes through its fixture, which adds its output.
+        with contextlib.ExitStack() as settings:
+            with self._runningStandIn() as standIn:
+                basePort = standIn["basePort"]
+                settings.enter_context(self._connectionSettings(widget, **self._standInSettings(
+                    standIn, liveViewPort=0, stereoPort=0)))
                 widget._onConnectClicked()
                 self._waitForRow(
                     widget, "HS Cube",
                     lambda row: row["state"] == self.STATE_CUBE_COMPLETE + self.STAND_IN_MARK,
                     "HS Cube to complete")
-                standInRun.__exit__(None, None, None)
-                standInRun = None
+            # The stand-in has stopped; its fixture no longer reports it.
+            firstSender = standIn["process"].report()
+            try:
                 self._waitForRow(
                     widget, "HS Cube",
                     lambda row: row["state"] in (self.STATE_WAITING, self.STATE_NOT_RUNNING),
                     "HS Cube to lose the stand-in")
+            except AssertionError as failure:
+                message = str(failure.args[0]) if failure.args else ""
+                failure.args = (f"{message}\n\n{firstSender}",)
+                raise
 
-                with self._runningStandIn(appHeader=True, basePort=basePort):
-                    row = self._waitForRow(
-                        widget, "HS Cube",
-                        lambda row: row["state"].startswith(self.STATE_CUBE_COMPLETE),
-                        "HS Cube to complete from the app-form sender")
-                    self.assertEqual(row["state"], self.STATE_CUBE_COMPLETE,
-                                     "The stand-in's mark outlived its connection")
-                    self.assertTrue(row["lastMessage"].startswith(
-                        "HsCube - IMAGE 4 x 3 float32 - band 5 - "), row["lastMessage"])
-                    self.assertNotIn(" nm", row["lastMessage"])
-        finally:
-            if standInRun is not None:
-                standInRun.__exit__(None, None, None)
+            with self._runningStandIn(appHeader=True, basePort=basePort):
+                row = self._waitForRow(
+                    widget, "HS Cube",
+                    lambda row: row["state"].startswith(self.STATE_CUBE_COMPLETE),
+                    "HS Cube to complete from the app-form sender")
+                self.assertEqual(row["state"], self.STATE_CUBE_COMPLETE,
+                                 "The stand-in's mark outlived its connection")
+                self.assertTrue(row["lastMessage"].startswith(
+                    "HsCube - IMAGE 4 x 3 float32 - band 5 - "), row["lastMessage"])
+                self.assertNotIn(" nm", row["lastMessage"])
 
     def test_hsCubeConnectorIsListedButNeverStarted(self) -> None:
         """SLIA-036: the app serves one client per port, and SLIAFlow's reader is it."""
