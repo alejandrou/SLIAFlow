@@ -7,6 +7,8 @@ temporary folder that stand for no imagery.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import select
 import socket
@@ -21,9 +23,15 @@ import numpy
 import pyigtl
 from pyigtl.messages import CRC64
 
-from stratum_sim import contract, igtl_recorder, iuma_app_standin
+from stratum_sim import contract, igtl_recorder, igtl_transport, iuma_app_standin
+from tests import support
 
-from .test_iuma_app_standin import FIXTURE_WAVELENGTHS, freeBasePort, writeFixtureCube
+from .test_iuma_app_standin import (
+    FIXTURE_WAVELENGTHS,
+    heldPort,
+    startedStandIn,
+    writeFixtureCube,
+)
 
 WAIT_SEC = 10.0
 
@@ -60,15 +68,26 @@ def waitFor(condition, timeoutSec: float = WAIT_SEC) -> bool:
 
 
 class _RawServer:
-    """A one-client TCP server that sends given bytes and records what it receives."""
+    """A one-client TCP server that sends given bytes and records what it receives.
+
+    It binds without `SO_REUSEADDR`, which on Windows would let it bind over
+    another listener without a word, and raises `PortRefusedError` when the port
+    is held, so that `support.startOnFreePorts` can choose another (SLIA-056).
+    """
 
     def __init__(self, port: int) -> None:
         self.port = port
         self.received = bytearray()
         self.connected = threading.Event()
         self._listener = socket.socket()
-        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._listener.bind(("127.0.0.1", port))
+        try:
+            self._listener.bind(("127.0.0.1", port))
+        except OSError as error:
+            self._listener.close()
+            if not igtl_transport._meansPortIsHeld(error):
+                raise
+            raise igtl_transport.PortRefusedError(
+                f"127.0.0.1:{port} is already being served: {error}") from error
         self._listener.listen(1)
         self._client = None
         self._thread = threading.Thread(target=self._accept, daemon=True)
@@ -290,8 +309,8 @@ class RecorderStandInTest(unittest.TestCase):
         self._folder = tempfile.TemporaryDirectory()
         self.folder = Path(self._folder.name)
         self.out = self.folder / "recording"
-        self.basePort = freeBasePort()
-        self.ports = [self.basePort, self.basePort + 1, self.basePort + 2]
+        self.basePort = None
+        self.ports = None
         self.recorder = None
         self.standIn = None
 
@@ -305,10 +324,11 @@ class RecorderStandInTest(unittest.TestCase):
     def _startStandIn(self, dropBands=()):
         header, values = writeFixtureCube(self.folder)
         cube = iuma_app_standin.readCube(header)
-        self.standIn = iuma_app_standin.StandIn(
-            cube, basePort=self.basePort, frameRate=20.0, bandInterval=0.01,
-            cubeInterval=3600.0, dropBands=set(dropBands), report=lambda _line: None)
-        self.standIn.start()
+        self.standIn = support.startOnFreePorts(lambda basePort: startedStandIn(
+            cube, basePort=basePort, frameRate=20.0, bandInterval=0.01,
+            cubeInterval=3600.0, dropBands=set(dropBands), report=lambda _line: None))
+        self.basePort = self.standIn.basePort
+        self.ports = [self.basePort, self.basePort + 1, self.basePort + 2]
         return header, values
 
     def _startRecorder(self, compareCube=None):
@@ -377,13 +397,21 @@ class RecorderStandInTest(unittest.TestCase):
             self.assertLess(len(line), 4096, "A log line is large enough to hold pixels")
             self.assertNotIn("pixels", record)
 
-    def test_recordsFromAServerThatStartsLater(self):
-        port = freeBasePort()
-        self.recorder = igtl_recorder.Recorder("127.0.0.1", [port], self.out,
+    def _startRecorderThenServer(self, port):
+        """A start for `support.startOnFreePorts`: a recorder, then 1.5 s later its server."""
+        # Each start records into its own folder.
+        self.recorder = igtl_recorder.Recorder("127.0.0.1", [port], self.out / str(port),
                                                report=lambda _line: None)
         self.recorder.start()
         time.sleep(1.5)
-        server = _RawServer(port)
+        try:
+            return _RawServer(port)
+        except igtl_transport.PortRefusedError:
+            self.recorder.stop()
+            self.recorder = None
+            raise
+
+    def _assertRecordsFromServer(self, server):
         try:
             self.assertTrue(server.connected.wait(WAIT_SEC), "The recorder never tried again")
             image = numpy.arange(6, dtype=numpy.uint16).reshape(1, 2, 3)
@@ -393,10 +421,31 @@ class RecorderStandInTest(unittest.TestCase):
             self.recorder.stop()
             server.close()
 
+    def test_recordsFromAServerThatStartsLater(self):
+        self._assertRecordsFromServer(support.startOnFreePorts(self._startRecorderThenServer))
+
+    def test_recordsFromAServerThatStartsLaterOnAPortTakenAtFirst(self):
+        with heldPort() as held:
+            choices = []
+
+            def choosePort():
+                choices.append(held if not choices else support.freeBasePort())
+                return choices[-1]
+
+            retries = []
+            server = support.startOnFreePorts(self._startRecorderThenServer,
+                                              choosePort=choosePort, report=retries.append)
+        self.addCleanup(server.close)
+        shown = "\n".join(retries) or "(no retry)"
+        self.assertNotEqual(server.port, held, shown)
+        self.assertIn(f"127.0.0.1:{held} is already being served", retries[0], shown)
+        # The recorder of the refused start was stopped: stopping writes its summary.
+        self.assertTrue((self.out / str(held) / "summary.md").exists(), shown)
+        self._assertRecordsFromServer(server)
+
     def test_sendsNothingToTheServer(self):
-        port = freeBasePort()
-        server = _RawServer(port)
-        self.recorder = igtl_recorder.Recorder("127.0.0.1", [port], self.out,
+        server = support.startOnFreePorts(_RawServer)
+        self.recorder = igtl_recorder.Recorder("127.0.0.1", [server.port], self.out,
                                                report=lambda _line: None)
         try:
             self.recorder.start()
@@ -432,8 +481,8 @@ class RecorderRawServerTest(unittest.TestCase):
         self._folder = tempfile.TemporaryDirectory()
         self.folder = Path(self._folder.name)
         self.out = self.folder / "recording"
-        self.port = freeBasePort()
-        self.server = _RawServer(self.port)
+        self.server = support.startOnFreePorts(_RawServer)
+        self.port = self.server.port
         self.recorder = None
 
     def tearDown(self):
@@ -490,6 +539,66 @@ class RecorderRawServerTest(unittest.TestCase):
         self.assertIn("STRING 'HsCube' \"end of cube\" (1)", summary)
         for line in (self.out / "messages.jsonl").read_text(encoding="utf-8").splitlines():
             json.loads(line, parse_constant=self.fail)
+
+
+class RawServerPortRetryTest(unittest.TestCase):
+    """`_RawServer` on a port that was taken moves to another one (SLIA-056)."""
+
+    def test_rawServerMovesOffATakenPort(self):
+        with heldPort() as held:
+            choices = []
+
+            def choosePort():
+                choices.append(held if not choices else support.freeBasePort())
+                return choices[-1]
+
+            retries = []
+            server = support.startOnFreePorts(_RawServer, choosePort=choosePort,
+                                              report=retries.append)
+            try:
+                shown = "\n".join(retries) or "(no retry)"
+                self.assertNotEqual(server.port, held, shown)
+                self.assertGreaterEqual(len(retries), 1, shown)
+                self.assertIn(f"127.0.0.1:{held} is already being served", retries[0], shown)
+                self.assertIn("(2 of 3)", retries[0], shown)
+            finally:
+                server.close()
+
+    def test_retriesAreReportedOnStderrByDefault(self):
+        with heldPort() as held:
+            choices = []
+
+            def choosePort():
+                choices.append(held if not choices else support.freeBasePort())
+                return choices[-1]
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                server = support.startOnFreePorts(_RawServer, choosePort=choosePort)
+            server.close()
+        shown = stderr.getvalue() or "(nothing on stderr)"
+        self.assertIn(f"The ports from 127.0.0.1:{held} were taken", shown)
+        self.assertIn("(2 of 3)", shown)
+        self.assertIn(f"127.0.0.1:{held} is already being served", shown)
+
+    def test_rawServerGivesUpAfterThreeTakenStarts(self):
+        with heldPort() as held:
+            choices = []
+
+            def choosePort():
+                choices.append(held)
+                return held
+
+            retries = []
+            with self.assertRaises(AssertionError) as failed:
+                support.startOnFreePorts(_RawServer, choosePort=choosePort, report=retries.append)
+        message = str(failed.exception)
+        # Three starts, as SLIA-054 set, whatever START_ATTEMPTS says.
+        self.assertEqual(len(choices), 3, message)
+        self.assertEqual(message.count(f"127.0.0.1:{held} is already being served"), 3, message)
+        self.assertEqual(len(retries), 2, "\n".join(retries))
+        self.assertIn("(2 of 3)", retries[0])
+        self.assertIn("(3 of 3)", retries[1])
 
 
 if __name__ == "__main__":
