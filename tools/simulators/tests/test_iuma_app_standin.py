@@ -10,10 +10,9 @@ parser: pyigtl refuses to unpack a sub-volume, which is how the app sends a band
 
 from __future__ import annotations
 
-import os
+import contextlib
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -23,8 +22,7 @@ import numpy
 import pyigtl
 
 from stratum_sim import contract, igtl_recorder, igtl_transport, iuma_app_standin
-
-SIMULATORS_ROOT = Path(__file__).resolve().parents[1]
+from tests import support
 
 # The app's device names and port offsets, from
 # docs/hardware/acquisition_app_and_hardware.md section 4 (independent of the
@@ -59,29 +57,6 @@ def writeFixtureCube(folder: Path, *, dataType: int = 4, name: str = "cube") -> 
     )
     values.tofile(folder / f"{name}.dat")
     return header, values
-
-
-def freeBasePort() -> int:
-    """A port P such that P, P + 1 and P + 2 are free at this moment."""
-    for _attempt in range(50):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            base = probe.getsockname()[1]
-        if base + 2 > 65535:
-            continue
-        held = []
-        try:
-            for offset in range(3):
-                candidate = socket.socket()
-                held.append(candidate)
-                candidate.bind(("127.0.0.1", base + offset))
-        except OSError:
-            continue
-        finally:
-            for candidate in held:
-                candidate.close()
-        return base
-    raise AssertionError("No three consecutive free local ports were found.")
 
 
 def receiveMessages(port: int, count: int, timeoutSec: float = 10.0) -> list:
@@ -147,6 +122,57 @@ def receiveRecords(port: int, count: int, timeoutSec: float = 10.0) -> list:
     return records
 
 
+def startedStandIn(cube, **options) -> iuma_app_standin.StandIn:
+    """A start for `support.startOnFreePorts`: a stand-in serving from the base port."""
+    standIn = iuma_app_standin.StandIn(cube, **options)
+    standIn.start()
+    return standIn
+
+
+def startedServer(port: int) -> igtl_transport.ImageStreamServer:
+    """A start for `support.startOnFreePorts`: an image stream server on the port."""
+    server = igtl_transport.ImageStreamServer(port=port)
+    server.start()
+    return server
+
+
+@contextlib.contextmanager
+def heldPort(offset: int = 0):
+    """A base port P with a socket listening on 127.0.0.1:P + offset until the block ends.
+
+    The holder binds port 0, so no other socket can take its port between the
+    choice and the bind. The ports from P up to P + offset - 1 were free while
+    the holder listened; they are not held, since the start under test opens them.
+    """
+    for _attempt in range(50):
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            held = holder.getsockname()[1]
+            base = held - offset
+            if base < 1024 or base + 2 > 65535 or not _portsAreFree(range(base, held)):
+                continue
+            holder.listen(1)
+            yield base
+            return
+    raise AssertionError(f"No port with {offset} free ports below it was found.")
+
+
+def _portsAreFree(ports) -> bool:
+    """Whether each port can be bound on 127.0.0.1 at this moment."""
+    probes = []
+    try:
+        for port in ports:
+            probe = socket.socket()
+            probes.append(probe)
+            probe.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    finally:
+        for probe in probes:
+            probe.close()
+    return True
+
+
 class CubeReaderTest(unittest.TestCase):
 
     def test_readsAFloat32BsqCubeAsStored(self):
@@ -201,16 +227,11 @@ class StandInWireTest(unittest.TestCase):
     def setUp(self):
         self._folder = tempfile.TemporaryDirectory()
         self.header, self.values = writeFixtureCube(Path(self._folder.name))
-        self.basePort = freeBasePort()
-        self.standIn = iuma_app_standin.StandIn(
-            iuma_app_standin.readCube(self.header),
-            basePort=self.basePort,
-            frameRate=20.0,
-            bandInterval=0.02,
-            cubeInterval=60.0,
-            dropBands={3},
-        )
-        self.standIn.start()
+        cube = iuma_app_standin.readCube(self.header)
+        self.standIn = support.startOnFreePorts(lambda basePort: startedStandIn(
+            cube, basePort=basePort, frameRate=20.0, bandInterval=0.02, cubeInterval=60.0,
+            dropBands={3}))
+        self.basePort = self.standIn.basePort
 
     def tearDown(self):
         self.standIn.stop()
@@ -264,13 +285,12 @@ class StandInAppFormTest(unittest.TestCase):
     def _sendOneCube(self, *, dataType=4, appHeader=False):
         with tempfile.TemporaryDirectory() as folder:
             header, values = writeFixtureCube(Path(folder), dataType=dataType)
-            basePort = freeBasePort()
-            standIn = iuma_app_standin.StandIn(
-                iuma_app_standin.readCube(header), basePort=basePort, bandInterval=0.0,
-                cubeInterval=60.0, appHeader=appHeader)
-            standIn.start()
+            cube = iuma_app_standin.readCube(header)
+            standIn = support.startOnFreePorts(lambda basePort: startedStandIn(
+                cube, basePort=basePort, bandInterval=0.0, cubeInterval=60.0,
+                appHeader=appHeader))
             try:
-                records = receiveRecords(basePort + 2, count=len(FIXTURE_WAVELENGTHS))
+                records = receiveRecords(standIn.basePort + 2, count=len(FIXTURE_WAVELENGTHS))
             finally:
                 standIn.stop()
         return records, values
@@ -355,8 +375,7 @@ class ImageStreamServerDeliveryTest(unittest.TestCase):
     """What the transport tells a producer about the messages it queued."""
 
     def setUp(self):
-        self.server = igtl_transport.ImageStreamServer(port=freeBasePort())
-        self.server.start()
+        self.server = support.startOnFreePorts(startedServer)
         self.addCleanup(self.server.stop)
         self.pyigtlServer = self.server._server
 
@@ -393,14 +412,8 @@ class StandInOutputTest(unittest.TestCase):
     def test_everyLineItPrintsSaysItIsAStandIn(self):
         with tempfile.TemporaryDirectory() as folder:
             header, _values = writeFixtureCube(Path(folder))
-            basePort = freeBasePort()
-            completed = subprocess.run(
-                [sys.executable, "-m", "stratum_sim.iuma_app_standin", "--cube", str(header),
-                 "--base-port", str(basePort), "--duration", "1"],
-                cwd=SIMULATORS_ROOT, capture_output=True, text=True, timeout=60,
-                env=dict(os.environ, PYTHONUNBUFFERED="1"),
-            )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+            basePort, completed = support.startOnFreePorts(support.startedStandInProcess(header))
+        self.assertEqual(completed.returncode, 0, support.describeRun(completed))
         lines = [line for line in completed.stdout.splitlines() if line.strip()]
         self.assertTrue(lines, "The stand-in printed nothing")
         for line in lines + [line for line in completed.stderr.splitlines() if line.strip()]:
@@ -411,6 +424,149 @@ class StandInOutputTest(unittest.TestCase):
         self.assertIn("not IUMA's app", banner)
         for offset, deviceName in APP_DEVICE_NAMES.items():
             self.assertIn(f"{deviceName} on 127.0.0.1:{basePort + offset}", completed.stdout)
+
+
+class PortRetryTest(unittest.TestCase):
+    """Starts on ports chosen by `freeBasePort()` move off a port that was taken (SLIA-056).
+
+    Another process can take one of the ports between the choice and the start.
+    Here a socket listening on 127.0.0.1 takes it, and the port chooser is told
+    to return that port.
+    """
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.header, _values = writeFixtureCube(Path(folder.name))
+        self.cube = iuma_app_standin.readCube(self.header)
+
+    def startedStandIn(self, basePort):
+        return startedStandIn(self.cube, basePort=basePort, bandInterval=0.0, cubeInterval=60.0)
+
+    def starts(self):
+        """Each kind of start: (start, the base port it opened, how to stop it).
+
+        The base port of a stand-in process also checks that the run that moved
+        ports went well, since a process that ends returns rather than raises.
+        """
+        def processBasePort(started):
+            basePort, completed = started
+            self.assertEqual(completed.returncode, 0, support.describeRun(completed))
+            return basePort
+
+        return {
+            "stand-in process": (support.startedStandInProcess(self.header),
+                                 processBasePort, lambda started: None),
+            "StandIn": (self.startedStandIn, lambda standIn: standIn.basePort,
+                        lambda standIn: standIn.stop()),
+            "ImageStreamServer": (startedServer, lambda server: server.port,
+                                  lambda server: server.stop()),
+        }
+
+    def test_eachStartMovesOffATakenPort(self):
+        for name, (start, portOf, stop) in self.starts().items():
+            with self.subTest(start=name), heldPort() as held:
+                choices = []
+
+                def choosePort(choices=choices, held=held):
+                    choices.append(held if not choices else support.freeBasePort())
+                    return choices[-1]
+
+                retries = []
+                started = support.startOnFreePorts(start, choosePort=choosePort,
+                                                   report=retries.append)
+                try:
+                    shown = "\n".join(retries) or "(no retry)"
+                    self.assertNotEqual(portOf(started), held, shown)
+                    # A fresh port can be taken too, so at least one retry, and the
+                    # first is this test's own.
+                    self.assertGreaterEqual(len(retries), 1, shown)
+                    self.assertIn(f"127.0.0.1:{held} is already being served", retries[0], shown)
+                    self.assertIn("(2 of 3)", retries[0], shown)
+                finally:
+                    stop(started)
+
+    def test_aStandInTakenAtItsThirdPortLetsTheFirstTwoGo(self):
+        with heldPort(offset=2) as base:
+            choices = []
+            released = {}
+
+            def choosePort():
+                if len(choices) == 1:
+                    # After the refused start and before the retry, whose fresh
+                    # ports could overlap these two and would then hold them.
+                    released.update((port, _portsAreFree([port])) for port in (base, base + 1))
+                choices.append(base if not choices else support.freeBasePort())
+                return choices[-1]
+
+            retries = []
+            standIn = support.startOnFreePorts(self.startedStandIn, choosePort=choosePort,
+                                               report=retries.append)
+            try:
+                shown = "\n".join(retries) or "(no retry)"
+                self.assertNotEqual(standIn.basePort, base, shown)
+                self.assertGreaterEqual(len(retries), 1, shown)
+                self.assertIn(f"127.0.0.1:{base + 2} is already being served", retries[0], shown)
+                # The refused start closed the listeners it had opened on the first two.
+                self.assertEqual(released, {base: True, base + 1: True}, shown)
+            finally:
+                standIn.stop()
+
+    def test_eachStartGivesUpAfterThreeTakenStarts(self):
+        for name, (start, _portOf, _stop) in self.starts().items():
+            with self.subTest(start=name), heldPort() as held:
+                choices = []
+
+                def choosePort(choices=choices, held=held):
+                    choices.append(held)
+                    return held
+
+                retries = []
+                with self.assertRaises(AssertionError) as failed:
+                    support.startOnFreePorts(start, choosePort=choosePort, report=retries.append)
+                message = str(failed.exception)
+                # Three starts, as SLIA-054 set, whatever START_ATTEMPTS says.
+                self.assertEqual(len(choices), 3, message)
+                self.assertEqual(message.count(f"127.0.0.1:{held} is already being served"),
+                                 3, message)
+                self.assertEqual(len(retries), 2, "\n".join(retries))
+                self.assertIn("(2 of 3)", retries[0])
+                self.assertIn("(3 of 3)", retries[1])
+
+    def test_aFailureThatIsNotATakenPortIsNotRetried(self):
+        reservedPort = min(contract.RESERVED_PORTS)
+        failures = {
+            "not a port error": (ValueError, lambda _port: int("not a port")),
+            "reserved port": (igtl_transport.PortRefusedError,
+                              lambda _port: startedServer(reservedPort)),
+        }
+        for name, (expected, start) in failures.items():
+            with self.subTest(failure=name):
+                calls = []
+                retries = []
+
+                def counted(port, start=start, calls=calls):
+                    calls.append(port)
+                    return start(port)
+
+                with self.assertRaises(expected):
+                    support.startOnFreePorts(counted, report=retries.append)
+                self.assertEqual(len(calls), 1, "\n".join(retries))
+                self.assertEqual(retries, [])
+
+    def test_aFailedStandInRunShowsItsExitCodeAndOutput(self):
+        with heldPort() as held:
+            # The port is taken on purpose, so it is run directly, never retried.
+            completed = support.runStandInProcess(self.header, held)
+        message = support.describeRun(completed)
+        self.assertIn("exit code 1", message)
+        self.assertIn(f"127.0.0.1:{held} is already being served", message)
+        self.assertIn("stderr:", message)
+
+        message = support.describeRun(subprocess.CompletedProcess(
+            ["helper"], 3, stdout="a line on stdout\n", stderr="a line on stderr\n"))
+        for expected in ("exit code 3", "a line on stdout", "a line on stderr"):
+            self.assertIn(expected, message)
 
 
 if __name__ == "__main__":
