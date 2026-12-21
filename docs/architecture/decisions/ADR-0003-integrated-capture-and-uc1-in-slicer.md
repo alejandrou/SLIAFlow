@@ -7,7 +7,7 @@ accepted: 2026-09-17
 amended: 2026-09-18 (decision 3, ground-truth label overlay)
 related_tasks: SLIA-027, SLIA-028, SLIA-029, SLIA-030, SLIA-021
 supersedes: ADR-0001 (rules 1-3, demo-mode opt-in, genuine-over-simulated precedence), ADR-0002 (in full)
-superseded_in_part_by: ADR-0004, ADR-0005
+superseded_in_part_by: ADR-0004, ADR-0005, ADR-0008
 ---
 
 # ADR-0003 - Run capture and UC1 inside Slicer, and show its outputs standalone
@@ -25,6 +25,11 @@ Superseded in part by `ADR-0005` on 2026-10-07, accepted during the
 specification of `SLIA-039`: the 2026-09-18 amendment of decision 3 is
 withdrawn with the ground-truth overlay, so decision 3 reads as it did before
 it.
+
+Superseded in part by `ADR-0008` on 2026-12-21, accepted during `SLIA-046`:
+UC1 and UC2 run as separate processes outside Slicer (decisions 1 and
+2), and the capture ID of decision 5 is given by the distributor, with a run
+ID for each run. The rest stands.
 
 Proposed the same day, from decisions the project owner made after a
 Slicer-skill review of the task's first draft.

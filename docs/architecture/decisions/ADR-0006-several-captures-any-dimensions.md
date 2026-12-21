@@ -6,6 +6,7 @@ date: 2026-10-08
 accepted: 2026-10-08
 related_tasks: SLIA-040, SLIA-041
 supersedes: ADR-0004 (decision 1, what remained of it; decision 7, the naming of 002-04), ADR-0005 (decisions 2 and 3, the single cube)
+superseded_in_part_by: ADR-0008
 ---
 
 # ADR-0006 - Several IUMA LCTF captures, chosen by the operator, of any dimensions
@@ -19,6 +20,11 @@ below.
 On acceptance, `ADR-0004` and `ADR-0005` gain `superseded_in_part_by: ADR-0006`
 in their front matter and a line in their Status sections. Their bodies are not
 rewritten.
+
+Superseded in part by `ADR-0008` on 2026-12-21, accepted during `SLIA-046`:
+the recorded capture is chosen by the stand-in, not by Slicer, from the
+`SLIA-050` cutover (decision 1). The capture set, dimensions and provenance
+rules still apply. The rest stands.
 
 ## Context
 
