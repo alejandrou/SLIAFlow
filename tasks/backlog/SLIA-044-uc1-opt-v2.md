@@ -3,7 +3,7 @@ id: SLIA-044
 title: UC1 opt_v2 - verify compatibility before replacing the working build
 status: backlog
 branch:
-priority: high
+priority: low
 depends_on: SLIA-040
 required_skills: [slicer]
 optional_tools: []
@@ -11,6 +11,23 @@ related_adrs: [ADR-0003, ADR-0004, ADR-0006]
 ---
 
 # SLIA-044 - UC1 opt_v2 - verify compatibility before replacing the working build
+
+## Parked
+
+**Not eligible for `Start the next task`.** *Parked on 2026-12-21* at the
+owner's decision, with its priority lowered from high to low.
+
+- **Work in progress on its branch.** `feature/SLIA-044-uc1-opt-v2` holds one
+  `WIP:` commit, `fdf9bd1`, that is not merged. The branch's copy of this card
+  is in `tasks/active/` there and records where the work stopped: opt_v2 ran out
+  of its 4 GB pool at 2160 x 2160.
+- **Why it waits.** The main line is UC1 and UC2 as separate processes:
+  `SLIA-046`, `SLIA-047`, `SLIA-048`, `SLIA-049`, `SLIA-052` and `SLIA-050`, all
+  high priority.
+  Once UC1 runs as its own process (`SLIA-049`), opt_v2 is evaluated as the
+  build that process runs. Adopting it must keep `SLIA-042`'s guarantees.
+- **To resume:** the owner names this card. Check out the branch and bring its
+  card back into the lifecycle; only one task may be in active or review.
 
 ## Goal
 

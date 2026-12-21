@@ -3,7 +3,7 @@ id: SLIA-048
 title: UC2 as a separate process, with its map received and shown in Slicer
 status: backlog
 branch:
-priority: medium
+priority: high
 depends_on: SLIA-047
 required_skills: [slicer]
 optional_tools: []

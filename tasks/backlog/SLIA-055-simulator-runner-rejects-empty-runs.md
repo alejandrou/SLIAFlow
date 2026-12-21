@@ -3,7 +3,7 @@ id: SLIA-055
 title: The simulator test runner fails when no test really ran
 status: backlog
 branch:
-priority: medium
+priority: low
 depends_on: SLIA-043
 required_skills: []
 optional_tools: []
@@ -11,6 +11,16 @@ related_adrs: []
 ---
 
 # SLIA-055 - The simulator test runner fails when no test really ran
+
+## Off the main line
+
+*Priority lowered from medium to low on 2026-12-21* at the owner's decision.
+
+- The main line is UC1 and UC2 as separate processes: `SLIA-046`,
+  `SLIA-047`, `SLIA-048`, `SLIA-049`, `SLIA-052` and `SLIA-050`, all high
+  priority.
+- This card does not block them: it hardens the fast checks, which pass today
+  with 64 tests run. Start it by naming it.
 
 ## Goal
 

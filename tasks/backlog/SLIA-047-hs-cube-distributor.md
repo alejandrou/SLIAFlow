@@ -3,7 +3,7 @@ id: SLIA-047
 title: HS cube distributor - one client of the app, the same cube for Slicer, UC1 and UC2
 status: backlog
 branch:
-priority: medium
+priority: high
 depends_on: SLIA-046
 required_skills: [slicer]
 optional_tools: []
@@ -125,6 +125,10 @@ Proposed; confirmed at specification.
 - `extensions/SLIAFlow/SLIAFlow/SLIAFlowLib/SLIAFlowTest.py`
 - `scripts/development/run-separated-session.ps1` (new)
 - `docs/development/openigtlink_setup.md`, `project_structure.md`
+- `pyproject.toml`, `scripts/development/run-python-quality.ps1` (Ruff's
+  `include` and targets: the coverage check fails on a new Python folder)
+- `scripts/development/run-fast-checks.ps1` (the distributor's tests as a
+  step, if they need no Slicer)
 
 ## Relevant skills and references
 

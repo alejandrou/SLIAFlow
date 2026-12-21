@@ -3,7 +3,7 @@ id: SLIA-049
 title: UC1 as a separate process, with its five images received and shown in Slicer
 status: backlog
 branch:
-priority: medium
+priority: high
 depends_on: SLIA-048, SLIA-042
 required_skills: [slicer]
 optional_tools: []

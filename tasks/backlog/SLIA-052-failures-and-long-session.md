@@ -3,7 +3,7 @@ id: SLIA-052
 title: The separated session under failures and over a long session, on one computer
 status: backlog
 branch:
-priority: medium
+priority: high
 depends_on: SLIA-049
 required_skills: [slicer]
 optional_tools: []

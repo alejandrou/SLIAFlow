@@ -3,7 +3,7 @@ id: SLIA-045
 title: Plug-and-play live view - the app's LiveView and connected cameras by name, started on their own
 status: backlog
 branch:
-priority: high
+priority: low
 depends_on: SLIA-037
 required_skills: [slicer]
 optional_tools: []
@@ -11,6 +11,18 @@ related_adrs: [ADR-0003, ADR-0004]
 ---
 
 # SLIA-045 - Plug-and-play live view - the app's LiveView and connected cameras by name, started on their own
+
+## Off the main line
+
+*Priority lowered from high to low on 2026-12-21* at the owner's decision.
+
+- The main line is UC1 and UC2 as separate processes: `SLIA-046`,
+  `SLIA-047`, `SLIA-048`, `SLIA-049`, `SLIA-052` and `SLIA-050`, all high
+  priority.
+- This card does not block them. The app's LiveView goes straight to Slicer
+  and stays that way when UC1 and UC2 are separated. The cameras listed by
+  Slicer are only for tests on site.
+- Start it by naming it, for example before a visit to the hospital.
 
 ## Goal
 

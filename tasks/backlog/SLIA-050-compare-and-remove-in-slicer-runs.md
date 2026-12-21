@@ -3,7 +3,7 @@ id: SLIA-050
 title: Compare the separate processes with the in-Slicer runs on every capture, then remove the in-Slicer runs
 status: backlog
 branch:
-priority: medium
+priority: high
 depends_on: SLIA-052
 required_skills: [slicer]
 optional_tools: []

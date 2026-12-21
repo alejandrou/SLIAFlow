@@ -3,7 +3,7 @@ id: SLIA-046
 title: UC1 and UC2 as separate processes - the decision (ADR-0008) and the message contract
 status: backlog
 branch:
-priority: medium
+priority: high
 depends_on: SLIA-040, SLIA-043
 required_skills: [slicer]
 optional_tools: []

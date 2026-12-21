@@ -12,6 +12,17 @@ related_adrs: [ADR-0003, ADR-0004]
 
 # SLIA-009 - Operator runbook and shutdown hardening for the built application
 
+## Off the main line
+
+*Marked on 2026-12-21* at the owner's decision; its priority stays low.
+
+- The main line is UC1 and UC2 as separate processes: `SLIA-046`,
+  `SLIA-047`, `SLIA-048`, `SLIA-049`, `SLIA-052` and `SLIA-050`, all high
+  priority.
+- The runbook describes how the application is started and shut down, which
+  changes when UC1 and UC2 run as separate processes. Write it after
+  `SLIA-050`, and rewrite its requirements for that application first.
+
 ## Goal
 
 A person who has never seen the code can start `SlicerWithSLIAFlow.exe`, run a
