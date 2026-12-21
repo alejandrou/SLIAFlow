@@ -18,7 +18,7 @@ nothing. When it and another document disagree, the order in `AGENTS.md`
 applies:
 
 - the accepted ADRs in `docs/architecture/decisions/`, `ADR-0001` to
-  `ADR-0006`, which also record what each supersedes;
+  `ADR-0006` and `ADR-0008`, which also record what each supersedes;
 - the one task in `tasks/active/` or `tasks/review/`;
 - the module README, `extensions/SLIAFlow/README.md`, which describes what the
   operator sees in detail.
@@ -138,12 +138,43 @@ the completed cards and in Git history.
 
 ## Next
 
+The main line is UC1 and UC2 as separate processes, outside Slicer, as in the
+project's architecture (WP2 deck, page 11). `ADR-0008` decides it and
+`docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md` says what travels between
+the processes; both were accepted on 2026-12-21 (`SLIA-046`). Until
+`SLIA-050` removes them, UC1 and UC2 also run inside Slicer.
+
+```text
+app or stand-in --18946--> distributor --18951--> Slicer
+                                       --18952--> UC1 --18954--> Slicer
+                                       --18953--> UC2 --18956--> Slicer
+app or stand-in --18944 LiveView, 18945 stereo--> Slicer
+```
+
+The eight cards, in this order:
+
+| Card | Step |
+| --- | --- |
+| `SLIA-046` | The decision (`ADR-0008`) and the message contract |
+| `SLIA-047` | The distributor: one client of the app, the same cube for Slicer, UC1 and UC2 |
+| `SLIA-048` | UC2 as a separate process, its map shown in Slicer |
+| `SLIA-049` | UC1 as a separate process, its five images shown in Slicer |
+| `SLIA-052` | The separated session under failures and over a long session |
+| `SLIA-050` | Comparison with the in-Slicer runs on every capture, then their removal |
+| `SLIA-051` | Calibration of the app's raw cube in the distributor |
+| `SLIA-053` | The separated session with its processes on a second computer |
+
+The first end-to-end processing checks use calibrated cubes from the
+stand-in. The live raw stream can be viewed as received. Processing it needs
+an accepted calibration path from `SLIA-051` or compatible calibrated output
+from IUMA.
+
+Beside that line:
+
 - `SLIA-009`: an operator runbook and shutdown hardening for the built
   application, including the transport helpers the retired producers left.
 - `SLIA-041`: a capture sent to Slicer from another computer by a portable
   stand-in for IUMA's app.
-- `SLIA-042`: a UC1 run that fails on the GPU ends as a failure, and a cube
-  over the measured size is refused before Capture.
 - `ADR-0007`, proposed on 2026-10-09 and not accepted: UC1's tumour class over
   HS Cube's colour preview of the same capture. Until it is accepted every
   output is shown on its own.

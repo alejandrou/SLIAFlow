@@ -6,7 +6,7 @@ date: 2026-09-24
 accepted: 2026-09-24
 related_tasks: SLIA-031, SLIA-028, SLIA-032, SLIA-033, SLIA-034, SLIA-035, SLIA-030, SLIA-021, SLIA-009
 supersedes: ADR-0003 (decision 1 in part, decision 2 in part, decision 5 input validation)
-superseded_in_part_by: ADR-0005, ADR-0006
+superseded_in_part_by: ADR-0005, ADR-0006, ADR-0008
 ---
 
 # ADR-0004 - One IUMA LCTF cube as reference, and IUMA's acquisition app as the future source
@@ -25,6 +25,11 @@ Superseded in part by `ADR-0006` on 2026-10-08, accepted by the project owner
 when IUMA's 16 captures arrived: what remained of decision 1 (one cube, no
 choice), and decision 7's naming of `002-04`. Every capture in `input/` is
 offered, of any dimensions; `002-04` is now `S-N-002-04`.
+
+Superseded in part by `ADR-0008` on 2026-12-21, accepted during `SLIA-046`:
+in decision 2, the distributor becomes the client of the app's HS Cube
+port, and the processing path uses network links. Slicer stays the direct
+client of LiveView and stereo. The rest stands.
 
 Proposed on 2026-09-24 from decisions the project owner made in conversation
 that day. It is accepted by the project owner during the specification of

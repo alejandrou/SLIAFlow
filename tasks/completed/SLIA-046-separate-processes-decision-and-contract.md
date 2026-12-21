@@ -1,13 +1,13 @@
 ---
 id: SLIA-046
 title: UC1 and UC2 as separate processes - the decision (ADR-0008) and the message contract
-status: backlog
-branch:
+status: completed
+branch: feature/SLIA-046-separate-processes-decision-and-contract
 priority: high
 depends_on: SLIA-040, SLIA-043
 required_skills: [slicer]
 optional_tools: []
-related_adrs: [ADR-0003, ADR-0004, ADR-0006]
+related_adrs: [ADR-0003, ADR-0004, ADR-0006, ADR-0008]
 ---
 
 # SLIA-046 - UC1 and UC2 as separate processes - the decision (ADR-0008) and the message contract
@@ -94,8 +94,8 @@ It records these proposed decisions, each one open to the owner's change:
 7. **The app, real or simulated, is replaceable.** Nothing after port 18946
    knows which one is sending, except by the provenance the sender declares.
 
-It names what it supersedes (`ADR-0003` decisions 1 and 2, and the part of
-`ADR-0004` decision 2 quoted above) and what stays: provenance, five UC1
+It names what it supersedes in `ADR-0003`, `ADR-0004` and `ADR-0006`
+and what stays: provenance, five UC1
 outputs accepted together or not at all, no alteration of algorithm pixels, and
 the non-clinical notice. It records the alternatives: Slicer relays the cube;
 UC1 and UC2 each connect to the app; the processes share the cube through a
@@ -115,7 +115,7 @@ version number, covering:
   | 18952 | Distributor | UC1 | Cube |
   | 18953 | Distributor | UC2 | Cube |
   | 18954 | UC1 | Slicer | Results and status |
-  | 18955 | UC2 | Slicer | Results and status |
+  | 18956 | UC2 | Slicer | Results and status |
 
   18948 and 18949 stay reserved (`contract.RESERVED_PORTS`).
 - **Cube.** The app's own form, one IMAGE per band as a sub-volume of the whole
@@ -140,22 +140,22 @@ version number, covering:
   sends in order, also with cameras if they are available.
 - **A sender's own capture ID.** Optional, in header version 2 metadata. When it
   is there, every band of a cube must carry the same one, which closes the last
-  row. The stand-in sends it, except with `--app-header`. Asking IUMA for it is
-  pending (open decision 5).
+  row if the ID is unique to the sender's capture. The stand-in adds it under
+  `SLIA-047`. Asking IUMA for it is pending (open decision 5).
 - **Results.** One RGB uint8 IMAGE per file the algorithm writes: UC1's five
   BMPs and UC2's one PNG, pixel for pixel, with capture ID, run ID, output file
   name, its number and the number of images in the result, origin and detail.
-- **Runs.** Each run gets its own `uuid4().hex`, the run ID, made by the process
-  that runs the algorithm. Images are put together by capture ID and run ID,
-  never by capture ID alone: two runs of UC1 on one cube are not identical.
+- **Runs.** Each offer carries a work ID that survives retransmission, and each
+  run gets a new run ID made by the worker. Validate the full result bundle
+  against the worker, capture, work and run IDs.
 - **Status and errors.** Waiting, receiving, running, finished, failed and
   skipped, with the capture ID, the reason and the run time. STATUS or STRING
   is chosen at specification, after checking what OpenIGTLinkIF does with each.
 - **Late clients and replays.** Proposed:
-  - A client that connects late gets the last cube or the last result again,
-    whole, with its original capture ID and run ID.
-  - UC1 or UC2 that gets a cube it has already finished, well or badly, does not
-    run again. It sends that result again.
+  - A client that connects late gets the latest complete cube, work offer or
+    terminal outcome on that link, with the original IDs.
+  - UC1 or UC2 keeps its running and waiting offers and latest terminal
+    outcome. Replaying a retained work ID does not start another run.
   - One that was restarted, or stopped in the middle of a run, has no finished
     result. The replay starts a new run, with a new run ID.
   - Slicer ignores a cube or a result it already shows. A complete result of a
@@ -165,12 +165,12 @@ version number, covering:
   UC1 and UC2. Proposed: Slicer sends a short request with the capture ID, and the
   distributor, which already holds that cube, sends it. The cube does not go back
   through Slicer. A request is a new run, also for a cube already finished, and
-  waits like any other cube if a run is in progress. If the distributor no longer
-  holds that cube, the panel says so. The message and its port are chosen at
-  specification.
-- **Partial results.** A result that is cut before its last image is discarded
-  whole. The sender sends all of it again on the next connection, with the same
-  run ID. Images of two runs are never joined.
+  waits like any other cube if a run is in progress. The request ID becomes
+  the rerun's work ID. The distributor acknowledges acceptance or refusal on
+  18951.
+- **Partial results.** A result cut before completion is discarded whole. On
+  reconnect, the worker replays its latest terminal outcome. If it is the
+  same result, it retains its run ID.
 - **Overlaps.** What happens when a cube arrives during a run. Proposed: the run
   finishes, the newest waiting cube is next, and a cube passed over is reported.
 - **Queues and memory.** pyigtl queues at most 100 messages and drops the oldest
@@ -180,17 +180,18 @@ version number, covering:
   - The distributor holds at most three cubes, shared by all its consumers: the
     one being received, the newest complete one, and one older one still being
     sent. That is 1.84 GB for 1080 x 1301 float32 and 5.8 GB for raw cubes.
-  - When one more cube completes, a consumer still on the older one has that
-    send ended, and the cube is reported as skipped for it.
-  - The owner can change the limit after `SLIA-047` measures it.
+  - Bound bytes before allocating and use a send-progress timeout. A blocked
+    consumer can lose its in-flight send without blocking other clients.
+  - `SLIA-047` measures peak memory and sets the default byte and timeout limits.
 - **Provenance.** The origin the sender declared travels unchanged: `simulated`
   for the stand-in, `received` when nothing is declared.
 
 ### 3. Related documents
 
-The roadmap lists the eight cards and the target architecture. `ADR-0003` and
-`ADR-0004` gain their `superseded_in_part_by` line when the owner accepts
-`ADR-0008`, not before.
+The roadmap lists the eight cards and the target architecture. Append
+`ADR-0008` to the existing supersession lists in `ADR-0003` and `ADR-0004`
+on acceptance. The proposed `ADR-0006` back-reference requires an approved
+addition to this card's Files allowed list.
 
 ## Open decisions for the owner
 
@@ -226,13 +227,21 @@ The roadmap lists the eight cards and the target architecture. `ADR-0003` and
 
 ## Files allowed
 
-Proposed; confirmed at specification.
+Confirmed at specification on 2026-12-21.
 
-- `docs/architecture/decisions/ADR-0008-*.md` (new)
-- `docs/architecture/decisions/ADR-0003-*.md`, `ADR-0004-*.md` (status lines
-  only, on acceptance)
+- `docs/architecture/decisions/ADR-0008-uc1-and-uc2-as-separate-processes.md`
+  (new)
+- `docs/architecture/decisions/ADR-0003-integrated-capture-and-uc1-in-slicer.md`,
+  `docs/architecture/decisions/ADR-0004-iuma-lctf-cube-and-acquisition-app.md`
+  (front matter and Status section only, on acceptance)
+- `docs/architecture/decisions/ADR-0006-several-captures-any-dimensions.md`
+  (front matter and Status section only, on acceptance). Added on 2026-12-21
+  with the owner's approval of the reviewed `ADR-0008`, which supersedes part
+  of it.
 - `docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md` (new)
 - `docs/architecture/SLIAFLOW_IMPLEMENTATION_ROADMAP.md`
+- `tasks/active/SLIA-046-separate-processes-decision-and-contract.md` (this
+  card)
 
 ## Relevant skills and references
 
@@ -244,7 +253,40 @@ Proposed; confirmed at specification.
 
 ## Implementation plan
 
-To be written at specification.
+Written at specification on 2026-12-21. What the specification checked:
+
+- **Ports.** The working copy of the SlicerOpenIGTLink command round-trip
+  test binds 18955. UC2 moves to 18956 in the draft. The collision check
+  covers the five defaults in the port table. The retired ports 18947 and
+  18950 stay unused, and 18948 and 18949 stay reserved.
+- **App band order.** The one measured cube arrived in order, 1 to 109, with
+  at most 0.16 s between bands (`acquisition_app_and_hardware.md` section
+  4.1). No camera was connected, so it was not checked again; the contract
+  hands that check to `SLIA-047`.
+- **STATUS or STRING.** STRING. pyigtl has no STATUS message, and
+  `igtl_transport` already has `sendString` and `receiveStrings`.
+  OpenIGTLinkIF (`vtkMRMLIGTLConnectorNode.cxx` in SlicerOpenIGTLink) makes a
+  `vtkMRMLTextNode` from a STRING and a `vtkMRMLIGTLStatusNode` from a STATUS,
+  and copies metadata of every message type to `OpenIGTLink.<key>`
+  attributes. For the new processing links, decode each version 2 message
+  directly so status metadata and same-device images are preserved.
+- **Capture request.** Slicer sends `CaptureRequest` on its 18951 socket and
+  receives `CaptureReply` there. The existing HS Cube reader needs framed
+  status reception and request writing.
+
+Steps:
+
+1. Write `ADR-0008` as **proposed**, with the seven decisions, the known limit,
+   what it supersedes, what stays and the alternatives.
+2. Write the contract, version 0.1 draft, covering every item of requirement
+   2, with the device names, metadata keys and messages chosen above.
+3. Add the target architecture and the eight cards to the roadmap's Next
+   section, and drop `SLIA-042`, which is completed.
+4. Run the port search again on the finished documents.
+5. Give both documents to the owner. On acceptance: set `ADR-0008` to
+   accepted, raise the contract to 1.0, and add `superseded_in_part_by:
+   ADR-0008` and one Status line to `ADR-0003` and `ADR-0004`.
+6. Commit only when the owner authorizes it (acceptance criterion 5).
 
 ## Acceptance criteria
 
@@ -261,13 +303,26 @@ To be written at specification.
 
 | Acceptance criterion | Verified by | Type |
 | --- | --- | --- |
-| 1, 3, 4 | The owner's review of the two documents | manual |
+| 1, 3, 4 | Owner review, steps 1–4 and 6 below | manual |
 | 2 | A search of the repository for each proposed port | scripted |
 | 5 | `git ls-files` and `git log` on both files, after the owner authorizes the commit | scripted |
 
+No automated test is added or changed: the card has no code. The Slicer test
+runs and the Python quality script do not cover Markdown and are not needed
+for this card.
+
 ## Manual verification
 
-The owner reads the ADR and the contract.
+No Slicer session is needed.
+
+| # | Step | Expected | Result |
+| --- | --- | --- | --- |
+| 1 | Read `docs/architecture/decisions/ADR-0008-uc1-and-uc2-as-separate-processes.md` | Seven proposed decisions, the known limit, supersession scope and alternatives | |
+| 2 | Accept, change or refuse each of the seven decisions | Answers recorded under Human approval | |
+| 3 | Read `docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md` against requirement 2 | Each required item is covered | |
+| 4 | Trace an automatic offer, a reconnect replay and a Capture rerun through the contract | The replay keeps its work ID; the rerun changes its work ID and keeps its capture ID | |
+| 5 | Read the Next section of `docs/architecture/SLIAFLOW_IMPLEMENTATION_ROADMAP.md` | Eight cards and the target architecture, with UC2 results on 18956 | |
+| 6 | Check the supersession scope for `ADR-0003`, `ADR-0004` and `ADR-0006` | The draft identifies each affected decision and preserves the existing back-references | |
 
 ## Risks
 
@@ -284,6 +339,62 @@ This card is documentation.
 
 ## Completion evidence
 
+2026-12-21, implementation:
+
+- Branch `feature/SLIA-046-separate-processes-decision-and-contract` created
+  from `main` at `c9a87c0`; card moved with `git mv` (the rename is staged).
+- Created `ADR-0008-uc1-and-uc2-as-separate-processes.md` (status
+  `proposed`) and `SLIAFLOW_PROCESSING_CONTRACT.md` (version 0.1, draft).
+- Modified the roadmap's Next section.
+- `ADR-0003` and `ADR-0004` not touched: `ADR-0008` is not accepted.
+- The initial tracked-file search missed a local dependency test on 18955.
+  The revised port check is recorded in Review findings.
+- Not done: owner acceptance (criteria 1, 3, 4) and the commit (criterion 5).
+
+2026-12-21, acceptance:
+
+- Criterion 1: `ADR-0008` set to `accepted` on 2026-12-21 (see Human
+  approval).
+- Criterion 2: see Review findings; UC2 results moved to 18956.
+- Criterion 3: open decisions 2 to 6 were answered on 2026-12-17; decision 1
+  (the seven decisions) is accepted as reviewed.
+- Criterion 4: `ADR-0003`, `ADR-0004` and `ADR-0006` gained
+  `superseded_in_part_by: ADR-0008` and a Status line only after acceptance.
+- The contract raised to version 1.0.
+- Criterion 5: pending the commit, which the owner authorizes separately.
+  `SLIA-047` is not activated before it.
+
 ## Review findings
 
+- The local SlicerOpenIGTLink command round-trip test binds 18955. The draft
+  now assigns UC2 results to 18956. For 18951–18954 and 18956, `git grep -n
+  -w -E '1895[1-46]'` outside the task and draft documents and `rg -n -w
+  '1895[1-46]' workspace config tools scripts` excluding virtual environments
+  both returned exit 1 (no matches). `Get-NetTCPConnection -State Listen`
+  found no listener on those ports at review time.
+- `git diff --check HEAD` and `git diff --cached --check` exited 0.
+  A read-only Python check of all four documents exited 0 for whitespace,
+  consistent ports, proposal status, decision count, roadmap order and
+  OpenIGTLink device-name length.
+- Draft revised to preserve every processing message, separate work identity
+  from capture and run identity, and define Capture replies, bounded replay,
+  incomplete result handling and slow-consumer behavior.
+- Hardware order remains provisional. Test repeated camera sends and
+  reconnects in `SLIA-047` when the app and hardware are available. Test
+  the complementary-band loss as a known limitation with header version 1
+  and as a rejection when sender capture IDs are available.
+- The raw app stream is viewable; the first end-to-end processing checks use
+  calibrated input from the stand-in. `SLIA-050` retains the direct
+  processing path until the owner reviews parity and failure evidence.
+- `ADR-0008` identifies the recorded-capture selection change in `ADR-0006`.
+  That ADR is outside the current file allowlist.
+
 ## Human approval
+
+*Approved by the project owner on 2026-12-21, after the review findings were
+fixed: "change the task to done, reviewed and changes were made and its ok
+right now. so move the task to done and prepare it to pr".* Read as acceptance
+of `ADR-0008` as reviewed and of the contract, which became version 1.0.
+
+Not done before completion: the commit of criterion 5, and the PR. The review
+changes were not reviewed again.
