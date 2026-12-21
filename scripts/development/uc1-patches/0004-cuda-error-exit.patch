@@ -1,0 +1,27 @@
+diff --git a/main.cu b/main.cu
+--- a/main.cu
++++ b/main.cu
+@@ -185,6 +185,23 @@ int main(int argc, char **argv) {
+ 	auto duration_time = std::chrono::duration_cast<std::chrono::microseconds>(stop_time - start_time);
+ 	printf("Time simulation ---> %.3f ms\n\n", duration_time.count() / 1000.0); 
+ 
++	// SLIAFlow patch 0004, CUDA error exit. UC1's own error checks are
++	// commented out, so a failed allocation or kernel left the run to carry on
++	// and exit 0 with blank or single-colour images. Nothing in UC1 clears
++	// CUDA's last error during a run, so one check here, after the GPU has
++	// finished, sees any earlier failure: the error cudaDeviceSynchronize
++	// returns for the work still running, or else the last one recorded.
++	// The run then exits 1 without writing imageRGB.bmp.
++	cudaError_t cudaStatus = cudaDeviceSynchronize();
++	cudaError_t lastStatus = cudaGetLastError();
++	if (cudaStatus == cudaSuccess) {
++		cudaStatus = lastStatus;
++	}
++	if (cudaStatus != cudaSuccess) {
++		fprintf(stderr, "Cuda Error: %s\n", cudaGetErrorString(cudaStatus));
++		return EXIT_FAILURE;
++	}
++
+ 	//_________________OUTPUT_________________//
+ 	DEBUG("Write Matrix RGB");
+ 	char aux[MAX_PATH_LENGTH];

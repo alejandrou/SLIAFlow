@@ -50,6 +50,10 @@ acquisition app over OpenIGTLink.
    says the results are not validated on this cube (`ADR-0004` decision 5):
    the model was trained on another camera. On failure the previous result
    stays on screen marked `PREVIOUS RESULT - not from the current capture`.
+   A run that prints `Cuda Error` is a failure whatever its exit code, with
+   UC1's line in the status: the images it wrote before the error exist and
+   have the right size, but they are blank or single-colour (`SLIA-042`,
+   patch 0004 in `uc1_changes.md`).
 6. `svm.bmp` and `knn.bmp` paint each pixel with its class, from
    `FOUR_COLORS_MAP` in the UC1 source: green normal tissue, red tumour, blue
    hypervascularized, black background. `kmeans.bmp` is painted from cluster
@@ -91,6 +95,20 @@ name (`SLIAFlowCaptures.py`, `ADR-0006`).
   header and the paths given to UC1 and UC2 are built from it), a header path
   of 260 characters or more (Slicer cannot open it), or a path UC1 would cut
   at 127 characters. Each is still listed.
+- Capture also refuses, in the same way, a cube larger than UC1 was measured
+  to run on the build in use: 2300 x 2300 pixels (5,290,000) on this laptop,
+  `UC1_SIZE_LIMIT` in `SLIAFlowUc1Run.py`. The status gives the cube's lines,
+  samples and pixels, the limit and where it was measured
+  (`docs\development\uc1_performance.md`). The limit belongs to one build,
+  which `build-uc1.ps1` names in `build\uc1\UC1\uc1-build-identity.txt`. A
+  build without that file, or another build, is refused until its own limit
+  is measured with `measure-uc1.py sizes` and recorded (`SLIA-042`).
+- The same file records the SHA-256 of `stratum.opt.intermediate.exe` and
+  `parameters.txt` and the UUID of the GPU the build was checked on. A run
+  whose executable or parameters differ from those, for example a binary
+  rebuilt or copied in by hand, is refused before it starts (the cube is still
+  shown); run `build-uc1.ps1` again. UC1 is started with that GPU alone
+  visible (`CUDA_VISIBLE_DEVICES`).
 - Captures differ in size: most are 1080 x 1301, two are 1080 x 1080. Every
   panel shows a cube at its own lines and samples.
 
@@ -339,7 +357,10 @@ stand-in assumes about the real app.
   - The volume has SLIAFlow's own geometry: the app's spacing 1 and centred
     origin carry no physical information.
 - **Capture on the cube from the app.** With no complete cube received,
-  Capture is refused before anything is frozen or saved.
+  Capture is refused before anything is frozen or saved. So is a received
+  cube larger than UC1 was measured to run, as a cube on disk is. None can
+  arrive today: a 109-band float32 cube over that size is more than the
+  1 GiB a message may carry.
   - On a float32 109-band cube, Capture writes the cube once, as an ENVI
     float32 cube under the names UC2 reads, to the gitignored
     `workspace\received-cube\received-from-app` folder, which the next such

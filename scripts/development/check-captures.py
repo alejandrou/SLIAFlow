@@ -6,17 +6,21 @@ rule as the module), or only those named with `--capture`, five steps:
 1. Cube. SLIAFlow's own `loadCalibratedCube` accepts the cube (path length,
    data type 4, bsq, byte order 0, no header offset, nanometres, one number per
    band, size), its `describeUc1Input` maps its wavelengths onto UC1's bands
-   and accepts the capture's name, and `assertUc1PathsFit` finds UC1's paths
-   for it short enough (ADR-0004 decisions 4 and 6). These are the checks
+   and accepts the capture's name, `assertUc1PathsFit` finds UC1's paths
+   for it short enough (ADR-0004 decisions 4 and 6), and `assertUc1SizeFits`
+   finds it no larger than UC1 was measured to run on the staged build, which
+   must be that measured build (SLIA-042). These are the checks
    SLIAFlow makes when Capture is pressed, not a copy of them, so a capture
    refused here is one SLIAFlow refuses before freezing, with the same reason.
 2. UC1. SLIAFlow's own `writeUc1Input` maps the cube onto the 93 model bands
    under the staged build's input folder, re-reading it before and after the
    copy as before a run (`assertUc1InputUnchanged`). What it wrote must be,
    byte for byte, the mapping `uc_oracles.mappedCubeDifference` restates from
-   the cube's header. UC1 is run on it, as SLIAFlow runs it, within the
-   module's 60 s timeout. It must exit 0 and write its six images at the
-   cube's samples x lines.
+   the cube's header. UC1 is run on it, as SLIAFlow runs it: only if the
+   staged executable and parameters.txt are the ones the build identity
+   records (`assertMatchesIdentity`), on the GPU it names alone, and within the
+   module's 60 s timeout. It must exit 0, print no `Cuda Error` (patch 0004),
+   and write its six images at the cube's samples x lines.
 3. UC1 oracles. `CalibratedImage_BIP.bmp` must be the image predicted from the
    cube, and `pca.bmp` within one grey level of NumPy's first principal
    component (`uc_oracles.py`, as `check-uc1.py` checks them).
@@ -98,7 +102,13 @@ from SLIAFlowLib.SLIAFlowUc1Input import (  # noqa: E402
     describeUc1Input,
     writeUc1Input,
 )
-from SLIAFlowLib.SLIAFlowUc1Run import Uc1RunError, assertUc1PathsFit  # noqa: E402
+from SLIAFlowLib.SLIAFlowUc1Run import (  # noqa: E402
+    CUDA_ERROR_MARKER,
+    Uc1Build,
+    Uc1RunError,
+    assertUc1PathsFit,
+    assertUc1SizeFits,
+)
 from SLIAFlowLib.SLIAFlowUc2Run import Uc2Build, Uc2RunError  # noqa: E402
 
 INPUT_ROOT = REPOSITORY_ROOT / "input"
@@ -144,11 +154,15 @@ def lastLines(text: str, count: int = 3) -> str:
 
 
 def runUc1(folder: Path) -> tuple[subprocess.CompletedProcess | None, float]:
+    # On the GPU the build was checked on alone, as SLIAFlow starts UC1.
+    # checkUc1 has already refused a build whose identity names none.
+    environment = dict(os.environ)
+    environment.update(Uc1Build(UC1_ROOT).processEnvironment())
     started = time.perf_counter()
     try:
         result = subprocess.run([str(UC1_EXECUTABLE), str(folder)], cwd=UC1_SOURCE,
                                 capture_output=True, text=True, errors="replace",
-                                timeout=UC1_TIMEOUT_SEC)
+                                timeout=UC1_TIMEOUT_SEC, env=environment)
     except subprocess.TimeoutExpired:
         result = None
     return result, time.perf_counter() - started
@@ -159,6 +173,7 @@ def checkCube(result: CaptureResult, inputRoot: Path, captureId: str) -> Uc1Inpu
     result.size = f"{cube.lines} x {cube.samples}"
     uc1Input = describeUc1Input(cube, UC1_ROOT / "input")
     assertUc1PathsFit(uc1Input)
+    assertUc1SizeFits(Uc1Build(UC1_ROOT), captureId, uc1Input.samples, uc1Input.lines)
     result.steps["Cube"] = "PASS"
     return uc1Input
 
@@ -166,6 +181,9 @@ def checkCube(result: CaptureResult, inputRoot: Path, captureId: str) -> Uc1Inpu
 def checkUc1(result: CaptureResult, uc1Input: Uc1Input) -> tuple[Path, np.ndarray] | None:
     """Run UC1 on the cube as SLIAFlow maps it; its output folder and the mapped cube if it passes."""
     cube = uc1Input.cube
+    # SLIAFlow refuses the run, not the capture, when the staged files are not
+    # the ones the build identity records.
+    Uc1Build(UC1_ROOT).assertMatchesIdentity()
     # SLIAFlow's own writer, but into the one reused folder, not the capture's.
     mapped = replace(uc1Input, name=MAPPED_CASE_NAME,
                      folder=(UC1_ROOT / "input" / MAPPED_CASE_NAME).resolve())
@@ -185,6 +203,10 @@ def checkUc1(result: CaptureResult, uc1Input: Uc1Input) -> tuple[Path, np.ndarra
     if completed.returncode != 0:
         result.steps["UC1"] = (f"FAIL: exit {completed.returncode}: "
                                f"{lastLines(completed.stderr or completed.stdout)}")
+        return None
+    if CUDA_ERROR_MARKER in completed.stdout or CUDA_ERROR_MARKER in completed.stderr:
+        result.steps["UC1"] = (f"FAIL: exit 0 after a GPU error: "
+                               f"{lastLines(completed.stderr + completed.stdout)}")
         return None
     for fileName in UC1_OUTPUTS:
         path = output / fileName

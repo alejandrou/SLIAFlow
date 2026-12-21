@@ -33,9 +33,11 @@ are 1080 x 1301, about 20 % more pixels; their UC1 run times are in
   pixels** (5.3 to 5.9 million pixels, 93 bands): 2300 ran and 2430 failed in
   each of four runs, with 2 to 8 GB of RAM free. The exact limit depends on
   what else uses the GPU and RAM. A full-frame LCTF cube, 4096 x 2160
-  (8.8 million pixels), is far above it and does not fit. Above the limit
-  **UC1 does not report a failure**: it exits normally and writes blank or
-  single-colour images. Only a check of the output catches it.
+  (8.8 million pixels), is far above it and does not fit. Until `SLIA-042`,
+  above the limit UC1 did not report a failure: it exited normally and wrote
+  blank or single-colour images. Since patch 0004 it exits 1 with a
+  `Cuda Error` line, and SLIAFlow refuses a cube over 2300 x 2300 before
+  Capture freezes anything (see Size limit).
 
 ## Capture to result
 
@@ -258,15 +260,90 @@ A desktop that uses more GPU memory would lower it. Four runs cannot rule out
 that it moves by a few percent on another day, so plan with 5.3 million
 pixels as the measured figure, not as a guaranteed one.
 
+### With patch 0004 (SLIA-042)
+
+On 2026-12-20 the build with patch 0004 (`uc1_changes.md`; build identity
+`c141095c128e8aa6`, `uc1_local_build.md`) was measured again with
+`measure-uc1.py sizes --repeat 3 2300x2300 2430x2430`:
+
+| Size | Run | Exit | Process s | GPU in use at idle | GPU in use at peak | RAM free before | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2300 x 2300 | 1 | 0 | 54.7 | 863 MiB | 7830 MiB | 3660 MiB | runs (SVM map identical) |
+| 2300 x 2300 | 2 | 0 | 36.9 | 774 MiB | 7779 MiB | 4960 MiB | runs (SVM map identical) |
+| 2300 x 2300 | 3 | 0 | 43.3 | 753 MiB | 7866 MiB | 5121 MiB | runs (SVM map identical) |
+| 2430 x 2430 | 1 | 1 | 30.4 | 2014 MiB | 7821 MiB | 5340 MiB | fails with `Cuda Error: an illegal memory access was encountered` |
+| 2430 x 2430 | 2 | 1 | 43.3 | 757 MiB | 7826 MiB | 6597 MiB | fails, same line |
+| 2430 x 2430 | 3 | 1 | 18.1 | 805 MiB | 7799 MiB | 7756 MiB | fails, same line |
+
+A single earlier run of 2430 x 2430 the same day ended the same way. The limit
+did not move. Every failure now ends in exit 1 with the error line, and
+`imageRGB.bmp` is not written. The images written before the check (`pca`,
+`svm`, `knn`, `kmeans`) are still single colours, which is why SLIAFlow fails
+a run on the line rather than reading the images.
+
+The runs were two to three times slower than in October (2300 x 2300 took 37 to
+55 s, against 14 to 20 s). That day the laptop had 3.5 to 8 GB of RAM free and
+other programs held 0.75 to 2 GB of GPU memory.
+
+On 2026-12-21, with the laptop less busy, the same command was run again on
+the same build:
+
+| Size | Run | Exit | Process s | GPU in use at idle | GPU in use at peak | RAM free before | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2300 x 2300 | 1 | 0 | 44.4 | 1857 MiB | 7870 MiB | 1304 MiB | runs (SVM map identical) |
+| 2300 x 2300 | 2 | 0 | 15.3 | 497 MiB | 7823 MiB | 7117 MiB | runs (SVM map identical) |
+| 2300 x 2300 | 3 | 0 | 15.9 | 474 MiB | 7809 MiB | 7002 MiB | runs (SVM map identical) |
+| 2430 x 2430 | 1 | 1 | 12.8 | 474 MiB | 7762 MiB | 6158 MiB | fails with `Cuda Error: an illegal memory access was encountered` |
+| 2430 x 2430 | 2 | 1 | 9.0 | 470 MiB | 7883 MiB | 7775 MiB | fails, same line |
+| 2430 x 2430 | 3 | 1 | 11.9 | 237 MiB | 7889 MiB | 7211 MiB | fails, same line |
+
+The limit is the same. With about 7 GB of RAM free, 2300 x 2300 took 15 to
+16 s, as in October. The first run started with 1.3 GB of RAM free and took
+44 s.
+
+Patch 0004 was then revised after review to check the status
+`cudaDeviceSynchronize` returns (`uc1_changes.md`), which made a new build,
+`5bbcb0d0c09a48ab`. Its identity now also names the GPU and the hashes of the
+staged files (`uc1_local_build.md`), and `measure-uc1.py` runs UC1 on that GPU
+alone and records the identity in its results. Measured on 2026-12-21 with the
+same command:
+
+| Size | Run | Exit | Process s | GPU in use at idle | GPU in use at peak | RAM free before | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2300 x 2300 | 1 | 0 | 34.7 | 927 MiB | 7862 MiB | 1707 MiB | runs (SVM map identical) |
+| 2300 x 2300 | 2 | 0 | 17.7 | 433 MiB | 7781 MiB | 5260 MiB | runs (SVM map identical) |
+| 2300 x 2300 | 3 | 0 | 13.9 | 383 MiB | 7781 MiB | 7153 MiB | runs (SVM map identical) |
+| 2430 x 2430 | 1 | 1 | 11.4 | 383 MiB | 7763 MiB | 5739 MiB | fails with `Cuda Error: an illegal memory access was encountered` |
+| 2430 x 2430 | 2 | 1 | 10.4 | 379 MiB | 7754 MiB | 7280 MiB | fails, same line |
+| 2430 x 2430 | 3 | 1 | 8.7 | 379 MiB | 7792 MiB | 7213 MiB | fails, same line |
+
+The limit is the same on the new build. Again the first 2300 x 2300 run, the
+one that started with little RAM free (1.7 GB), was the slow one. The slowness
+on 2026-12-20 and in these first runs most likely came from low free RAM (the
+run peaks at 4 to 7 GB of host memory), not from the GPU; this was not traced
+further. SLIAFlow stops a UC1 run after 60 s, so a cube near the limit on a
+laptop short of RAM can still end in a timeout. That is a failure shown as
+one, not a blank result.
+
+**SLIAFlow's limit.** `UC1_SIZE_LIMIT` in `SLIAFlowUc1Run.py` is 2300 x 2300,
+5,290,000 pixels, for build `5bbcb0d0c09a48ab` only (until the revision of
+patch 0004 on 2026-12-21, for build `c141095c128e8aa6`, measured above).
+Capture refuses a larger cube before freezing, whether it is on disk or received, saying its size, the
+limit and where it was measured. `check-captures.py` reports such a cube as a
+Cube failure. Another build, or one with no `uc1-build-identity.txt`, is
+refused until its own limit is measured this way and recorded in the constant.
+So is a run whose staged executable or `parameters.txt` is not the one the
+identity records.
+
 The UC1 process also commits six to nine times the cube's size in RAM
 (16.4 GiB at 2700 x 2700, against 15.3 GiB installed), so above about 2160 x 2160 this
 laptop pages to disk as well.
 
 What this means for the product: **a calibrated LCTF cube at the camera's full
-4096 x 2160 resolution cannot be classified on this laptop by UC1 as it is**,
-and if one were given to it, SLIAFlow would today show blank or single-colour
-images as a result (SLIAFlow checks that the five images exist, were written
-by this run and are valid images of the right size, not what they contain). IUMA's current calibrated cube, 1080 x
+4096 x 2160 resolution cannot be classified on this laptop by UC1 as it is**.
+Until `SLIA-042`, if one had been given to it, SLIAFlow would have shown blank or
+single-colour images as a result. Since then such a cube is refused before
+Capture freezes, and a GPU error in any run fails it. IUMA's current calibrated cube, 1080 x
 1080, runs with about 4.4 GiB of GPU memory to spare.
 
 ## Recommendation
@@ -288,10 +365,8 @@ either flag is a change to `build-uc1.ps1`'s definitions, recorded in
 
 Two findings are not settings but are worth their own cards:
 
-- **Above about 5.3 million pixels UC1 fails without saying so.** Before larger
-  cubes arrive, SLIAFlow should refuse a cube above a measured size, or UC1
-  should check its GPU allocations (a patch), so that a blank result is never
-  shown as a result.
+- **Above about 5.3 million pixels UC1 fails without saying so.** Done in
+  `SLIA-042`: patch 0004 and the size limit above.
 - **The cube goes through the disk twice at every Capture:** SLIAFlow writes the
   mapped cube (0.35 s) and UC1 reads it back (0.26 s). Skipping the write when
   the cube has not changed since the last Capture would save the first.

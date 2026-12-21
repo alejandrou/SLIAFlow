@@ -23,8 +23,18 @@ the hard way, restated here because a Slicer module cannot import that tooling:
   classifier runs on whatever was in the buffer. Model file sizes are checked.
 - The standalone Python runner uses the same staged build, so the build is held
   with the same `.uc1-runner.lock` for the whole run.
+- UC1 checks almost none of its GPU calls. Patch 0004 makes it print
+  `Cuda Error` and exit 1 after one failed; the line fails the run on either
+  stream, whatever the exit code. Out of GPU memory is the failure measured,
+  so a cube over the size measured on the build in use (`UC1_SIZE_LIMIT`) is
+  refused before anything starts, and so is a build that has no measured size.
+  The build is known by `uc1-build-identity.txt`, which also holds the hashes
+  of the staged executable and parameters.txt and the UUID of the GPU it was
+  checked on: a staged file that differs is refused, and UC1 is started with
+  that GPU alone visible (`CUDA_VISIBLE_DEVICES`).
 """
 
+import hashlib
 import logging
 import os
 import shutil
@@ -71,6 +81,48 @@ INPUT_FILE_NAMES = (INPUT_DATA_FILE_NAME, INPUT_HEADER_FILE_NAME)
 # data_loader.hpp. snprintf into this many bytes keeps at most 127 characters.
 MAX_PATH_LENGTH = 128
 PATH_TOO_LONG_MARKER = "Path too long"
+
+# SLIA-042. Patch 0004 prints this on stderr and exits 1 after a GPU error;
+# UC1's own checkCudaError prints it on stdout. Either fails the run.
+CUDA_ERROR_MARKER = "Cuda Error"
+
+# Written by build-uc1.ps1 beside the staged tree after a full build: which
+# build this is (patched source, definitions, target and GPU), as `build = `;
+# the GPU it was checked on, as `device = ` and its nvidia-smi UUID; and the
+# SHA-256 of each staged file a run depends on, under the file's name. The
+# build ID stays the same across rebuilds of the same source; the file hashes
+# do not, and they tie the identity to the files it was written beside.
+BUILD_IDENTITY_FILE_NAME = "uc1-build-identity.txt"
+BUILD_IDENTITY_KEY = "build"
+BUILD_IDENTITY_DEVICE_KEY = "device"
+PARAMETERS_FILE_NAME = "parameters.txt"
+IDENTITY_FINGERPRINTED_FILE_NAMES = (EXECUTABLE_NAME, PARAMETERS_FILE_NAME)
+MEASURE_SCRIPT_HINT = "scripts\\development\\measure-uc1.py"
+# CUDA numbers GPUs in its own order, which need not be nvidia-smi's. UC1 is
+# given only the GPU build-uc1.ps1 checked, by UUID, so the size measured on
+# it is the size that applies.
+CUDA_DEVICE_VARIABLE = "CUDA_VISIBLE_DEVICES"
+
+
+@dataclass(frozen=True)
+class Uc1SizeLimit:
+    """The largest cube, in lines x samples, measured to run on one UC1 build."""
+
+    build: str
+    maxPixels: int
+    measured: str
+
+
+# SLIA-042. Out of GPU memory UC1 fails, so a cube larger than this is refused
+# before Capture freezes anything. It holds for the build it was measured on
+# only: any other build is refused until it has a measured limit of its own.
+UC1_SIZE_LIMIT = Uc1SizeLimit(
+    build="5bbcb0d0c09a48ab",
+    maxPixels=2300 * 2300,
+    measured="2300 x 2300 ran and 2430 x 2430 ended in a GPU error on this laptop's "
+             "RTX 5050 (8 GB), measure-uc1.py sizes, 2026-12-21; "
+             "docs/development/uc1_performance.md",
+)
 
 # SLIA-027, decided by the project owner. A run on the 1080 x 1080 LCTF cube
 # took 2.7 s at SLIA-033, including process start and CUDA setup.
@@ -143,6 +195,36 @@ def assertUc1PathsFit(case) -> None:
                      bufferSize=MAX_PATH_LENGTH))
 
 
+def assertUc1SizeFits(build, name: str, samples: int, lines: int) -> None:
+    """Refuse a cube larger than UC1 was measured to run on the build in use.
+
+    Like the paths, this is checked when Capture is pressed, before anything is
+    frozen, and again before the run starts.
+    """
+    limit = UC1_SIZE_LIMIT
+    identity = build.identity
+    if identity is None:
+        raise Uc1RunError(_(
+            "The UC1 build in {root} has no {file}, so the largest cube it can run is not known. "
+            "Build it with {script}."
+        ).format(root=build.root, file=BUILD_IDENTITY_FILE_NAME, script=BUILD_SCRIPT_HINT))
+    if identity != limit.build:
+        raise Uc1RunError(_(
+            "The UC1 build in {root} is build {identity}, but the largest cube UC1 runs was "
+            "measured on build {measuredBuild} only. Measure this build with {measureScript} "
+            "sizes and record its limit in UC1_SIZE_LIMIT before running it."
+        ).format(root=build.root, identity=identity, measuredBuild=limit.build,
+                 measureScript=MEASURE_SCRIPT_HINT))
+    pixels = samples * lines
+    if pixels > limit.maxPixels:
+        raise Uc1RunError(_(
+            "Cube {case} is {lines} lines x {samples} samples ({pixels} pixels). UC1 was "
+            "measured to run up to {limit} pixels on this build ({measured}); a larger cube "
+            "ends in a GPU error."
+        ).format(case=name, lines=lines, samples=samples, pixels=f"{pixels:,}",
+                 limit=f"{limit.maxPixels:,}", measured=limit.measured))
+
+
 class Uc1Build:
     """The staged UC1 tree, laid out the way the binary's relative paths require."""
 
@@ -184,6 +266,72 @@ class Uc1Build:
 
     def caseOutputDirectory(self, caseName: str) -> Path:
         return self.outputDirectory / caseName
+
+    @property
+    def identityPath(self) -> Path:
+        return self.root / BUILD_IDENTITY_FILE_NAME
+
+    @property
+    def parametersPath(self) -> Path:
+        return self.sourceDirectory / PARAMETERS_FILE_NAME
+
+    def identityFields(self) -> dict | None:
+        """Every `key = value` line of the identity file, or None without one."""
+        try:
+            text = self.identityPath.read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return None
+        fields = {}
+        for line in text.splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.strip() and value.strip():
+                fields.setdefault(key.strip(), value.strip())
+        return fields
+
+    @property
+    def identity(self) -> str | None:
+        """The build's `build = ` line, as build-uc1.ps1 wrote it, or None without one."""
+        return (self.identityFields() or {}).get(BUILD_IDENTITY_KEY)
+
+    @property
+    def device(self) -> str | None:
+        """The UUID of the GPU build-uc1.ps1 checked this build on, or None."""
+        return (self.identityFields() or {}).get(BUILD_IDENTITY_DEVICE_KEY)
+
+    def assertMatchesIdentity(self) -> None:
+        """Refuse a build whose staged files are not the ones its identity was written for.
+
+        The identity is a file beside the build. A rebuilt or copied executable,
+        or a changed parameters.txt, would otherwise carry the measured build's
+        name, and its size limit, without being that build.
+        """
+        fields = self.identityFields() or {}
+        for fileName in IDENTITY_FINGERPRINTED_FILE_NAMES:
+            path = self.sourceDirectory / fileName
+            recorded = fields.get(fileName)
+            try:
+                actual = _sha256(path)
+            except OSError:
+                actual = None
+            if recorded is None or actual != recorded.lower():
+                raise Uc1RunError(_(
+                    "{file} in {directory} is not the file {identityFile} was written for: it is "
+                    "missing or has changed since the build, or the identity predates this check. "
+                    "The size measured for build {build} does not apply to it. Rebuild with "
+                    "{script}."
+                ).format(file=fileName, directory=self.sourceDirectory,
+                         identityFile=BUILD_IDENTITY_FILE_NAME,
+                         build=fields.get(BUILD_IDENTITY_KEY), script=BUILD_SCRIPT_HINT))
+        if not fields.get(BUILD_IDENTITY_DEVICE_KEY):
+            raise Uc1RunError(_(
+                "{identityFile} in {root} does not name the GPU the build was checked on, so UC1 "
+                "cannot be kept to it. Rebuild with {script}."
+            ).format(identityFile=BUILD_IDENTITY_FILE_NAME, root=self.root,
+                     script=BUILD_SCRIPT_HINT))
+
+    def processEnvironment(self) -> dict:
+        """The variables UC1 is started with on top of the caller's: its GPU only."""
+        return {CUDA_DEVICE_VARIABLE: self.device}
 
     def assertRunnable(self, case) -> None:
         """Name what is missing or unsafe before anything is started.
@@ -228,6 +376,10 @@ class Uc1Build:
                 "{modelBands}."
             ).format(case=case.name, bands=case.bands, modelBands=UC1_MODEL_BAND_COUNT))
         assertUc1PathsFit(case)
+        assertUc1SizeFits(self, case.name, case.samples, case.lines)
+        # Here, not when Capture is pressed: like a missing executable, a
+        # changed one is a build problem, and the cube is still shown.
+        self.assertMatchesIdentity()
 
     def acquireLock(self) -> None:
         """Hold the staged build for this run, or refuse. Never takes over a lock."""
@@ -288,6 +440,14 @@ class Uc1Build:
             writeUc1Input(case)
         except CalibratedCubeError as error:
             raise Uc1RunError(str(error)) from error
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as reader:
+        for block in iter(lambda: reader.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def collectOutputs(build: Uc1Build, case, runStartTime: float) -> dict:
@@ -373,7 +533,8 @@ class OwnedProcess:
     def running(self) -> bool:
         return self._process is not None
 
-    def start(self, program: str, arguments, workingDirectory: str) -> None:
+    def start(self, program: str, arguments, workingDirectory: str, environment=None) -> None:
+        """Start `program`. `environment` holds variables set on top of Slicer's own."""
         import qt
 
         if self._process is not None:
@@ -393,6 +554,11 @@ class OwnedProcess:
         for signal, slot in self._slots.items():
             process.connect(signal, slot)
         process.setWorkingDirectory(workingDirectory)
+        if environment:
+            processEnvironment = qt.QProcessEnvironment.systemEnvironment()
+            for name, value in environment.items():
+                processEnvironment.insert(name, value)
+            process.setProcessEnvironment(processEnvironment)
 
         timer = qt.QTimer()
         timer.setSingleShot(True)
@@ -533,6 +699,7 @@ class Uc1Run:
                 str(self.build.executablePath),
                 [str(self.case.folder)],
                 str(self.build.sourceDirectory),
+                environment=self.build.processEnvironment(),
             )
         except OSError as error:
             self._abandon()
@@ -624,6 +791,13 @@ class Uc1Run:
             return _("UC1 crashed on cube {case}. {lastError}").format(
                 case=name, lastError=self._lastErrorLine(outcome)
             ).strip()
+        cudaError = self._cudaErrorLine(outcome)
+        if cudaError is not None:
+            # Before the exit code: the images it wrote before the error exist
+            # and are fresh, and a build without patch 0004 exits 0 after one.
+            return _(
+                "UC1 reported a GPU error on cube {case}, so its images cannot be trusted: {line}"
+            ).format(case=name, line=cudaError)
         if outcome.exitCode != 0:
             return _("UC1 exited with code {code} on cube {case}. {lastError}").format(
                 code=outcome.exitCode, case=name, lastError=self._lastErrorLine(outcome)
@@ -633,6 +807,15 @@ class Uc1Run:
                 "UC1 reported '{marker}' on cube {case} and continued with a truncated "
                 "path, so its outputs cannot be trusted. Paths are limited to {limit} characters."
             ).format(marker=PATH_TOO_LONG_MARKER, case=name, limit=MAX_PATH_LENGTH - 1)
+        return None
+
+    @staticmethod
+    def _cudaErrorLine(outcome: ProcessOutcome) -> str | None:
+        """UC1's first `Cuda Error` line, on stderr or stdout, or None."""
+        for text in (outcome.stderr, outcome.stdout):
+            for line in text.splitlines():
+                if CUDA_ERROR_MARKER in line:
+                    return line.strip()
         return None
 
     @staticmethod
