@@ -31,9 +31,21 @@ Commands:
     measure-uc1.py report
     measure-uc1.py recheck
 
-UC1 exits 0 even when a CUDA call fails, so every run's outputs are checked
-(present, the cube's size, more than one colour) and a trial stops at the
-first run that fails the check. `run` compares the trial's outputs with the
+Since patch 0004 (SLIA-042) UC1 prints `Cuda Error` and exits 1 when a GPU
+call failed during a run. That catches the out-of-memory failure measured,
+not every possible one, and a build without the patch exits 0 after it, so
+a run fails on the line whatever its exit code, as in SLIAFlow, and every
+run's outputs are still checked (present, the cube's size, more than one
+colour); a trial stops at the first run that fails any way. `sizes` says how
+each failing size failed: a GPU error, silently, a timeout or another exit
+code.
+
+Both commands measure the product build as `uc1-build-identity.txt`
+describes it, and refuse one whose staged executable or parameters.txt is
+not the one recorded there (SLIAFlow's own check). UC1 is run on the GPU
+recorded there alone (`CUDA_VISIBLE_DEVICES`), and the GPU memory is read
+from that GPU. The results record the identity, so a size limit can be
+traced to the build it was measured on. `run` compares the trial's outputs with the
 `baseline` trial's (`--baseline` names another): pixels that differ, and the
 exact pixel count per class of every kept run. It writes
 `build/uc1/trials/results/<trial>.json`. `sizes` tiles the mapped cube to
@@ -117,6 +129,8 @@ KMEANS_ERROR_LINE = re.compile(r"KMeansError: (?P<e>[0-9.eE+-]+)")
 
 RUN_TIMEOUT_SEC = 120
 SIZE_TIMEOUT_SEC = 900
+# Patch 0004's line after a failed GPU call, as SLIAFlowUc1Run.CUDA_ERROR_MARKER.
+CUDA_ERROR_MARKER = "Cuda Error"
 # nvidia-smi's own loop; it delivers a sample about every 60 ms on this laptop.
 GPU_SAMPLE_MS = 50
 # Idle GPU memory is the median of the samples taken in this time before start.
@@ -143,6 +157,32 @@ def sliaflowModule(name: str):
         package.__path__ = [str(SLIAFLOW_LIBRARY)]
         sys.modules["SLIAFlowLib"] = package
     return importlib.import_module(f"SLIAFlowLib.{name}")
+
+
+def productBuildIdentity() -> dict:
+    """The product build's identity fields, after SLIAFlow's check that they still describe it."""
+    uc1Run = sliaflowModule("SLIAFlowUc1Run")
+    build = uc1Run.Uc1Build(PRODUCT_ROOT)
+    fields = build.identityFields()
+    if fields is None:
+        raise SystemExit(f"ERROR: {build.identityPath} is missing. Build UC1 with "
+                         "scripts\\development\\build-uc1.ps1 first.")
+    try:
+        build.assertMatchesIdentity()
+    except uc1Run.Uc1RunError as error:
+        raise SystemExit(f"ERROR: {error}") from None
+    return fields
+
+
+def deviceEnvironment(identity: dict) -> dict[str, str]:
+    """The GPU UC1 runs on, as SLIAFlow starts it."""
+    uc1Run = sliaflowModule("SLIAFlowUc1Run")
+    return {uc1Run.CUDA_DEVICE_VARIABLE: identity[uc1Run.BUILD_IDENTITY_DEVICE_KEY]}
+
+
+def failsOnGpuError(result: dict) -> bool:
+    """Whether UC1 printed patch 0004's line: a failed run, whatever its exit code."""
+    return result.get("cudaError") is not None
 
 
 def checkUc1Module():
@@ -221,13 +261,13 @@ def machineState() -> dict:
 
 
 class GpuMemorySampler:
-    """Device-wide used GPU memory, sampled by nvidia-smi in its own loop."""
+    """Device-wide used GPU memory of one GPU, sampled by nvidia-smi in its own loop."""
 
-    def __init__(self) -> None:
+    def __init__(self, device: str) -> None:
         self.samples: list[tuple[float, int]] = []
         self._process = subprocess.Popen(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits",
-             "-lms", str(GPU_SAMPLE_MS)],
+             "-i", device, "-lms", str(GPU_SAMPLE_MS)],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
@@ -304,11 +344,14 @@ def parseStdout(stdout: str) -> dict:
 
 def runUc1(source: Path, binaryName: str, inputFolder: Path, environment: dict[str, str],
            timeoutSec: float) -> dict:
-    """One UC1 run, with its timings and memory; its outputs stay in output/<cube>."""
+    """One UC1 run, with its timings and memory; its outputs stay in output/<cube>.
+
+    `environment` must pin the GPU (deviceEnvironment): its memory is the one sampled.
+    """
     output = source / "output" / inputFolder.name
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
-    sampler = GpuMemorySampler()
+    sampler = GpuMemorySampler(environment[sliaflowModule("SLIAFlowUc1Run").CUDA_DEVICE_VARIABLE])
     time.sleep(GPU_IDLE_SEC + 0.2)
     env = dict(os.environ)
     env.update(environment)
@@ -338,6 +381,8 @@ def runUc1(source: Path, binaryName: str, inputFolder: Path, environment: dict[s
         "hostPeakWorkingSetMiB": peakWorkingSet,
         "hostPeakCommitMiB": peakCommit,
         "outputsWritten": sorted(path.name for path in output.glob("*.bmp")),
+        "cudaError": next((line.strip() for line in (stderr + "\n" + stdout).splitlines()
+                           if CUDA_ERROR_MARKER in line), None),
         "stderrTail": stderr.strip().splitlines()[-3:],
         "stdoutTail": stdout.strip().splitlines()[-3:],
     }
@@ -395,8 +440,9 @@ def outputProblems(folder: Path, expected: tuple[str, ...], samples: int, lines:
                    readBmp) -> list[str]:
     """Why a run's outputs cannot be a classification of the cube, or nothing.
 
-    UC1 checks almost none of its CUDA calls and exits 0 after a failed
-    allocation, so the exit code proves nothing. Each expected image must
+    UC1 checks almost none of its CUDA calls. Patch 0004 exits 1 on CUDA's
+    last error at the end of a run, but a build without it exits 0 after a
+    failed allocation. Each expected image must
     exist, be a BMP of the cube's size and hold more than one colour: a failed
     run writes black or single-colour images (Size limit in
     uc1_performance.md). This catches a step that did not run, not a subtly
@@ -492,7 +538,9 @@ def commandRun(arguments) -> int:
             print(f"ERROR: {name} is not a UC1 parameter. Known: {', '.join(PARAMETER_NAMES)}")
             return 1
         parameters[name] = value
+    identity = productBuildIdentity()
     environment = dict(assignment.partition("=")[::2] for assignment in arguments.env or [])
+    environment.update(deviceEnvironment(identity))
 
     _, uc1Input = prepareConfiguredInput()
     source = prepareTrialFolder(arguments.trial, binary, parameters)
@@ -500,6 +548,7 @@ def commandRun(arguments) -> int:
     state = machineState()
     print(f"Trial {arguments.trial}: {binary.name} ({sha256(binary)[:12]}), "
           f"{arguments.warmups} warm-up + {arguments.runs} runs on {uc1Input.folder}")
+    print(f"  product build {identity.get('build')}, GPU {identity.get('device')}")
     print(f"  {state['power']}, {state['powerScheme']}, GPU {state['gpu']}")
 
     readBmp = checkUc1Module().readBmp
@@ -519,11 +568,11 @@ def commandRun(arguments) -> int:
             print(f"  {label}: exit {result['exitCode']}, {result['wallSec']:.2f} s wall, "
                   f"Time simulation {result['simulationMs']} ms, GPU +{result['gpuRiseMiB']} MiB, "
                   f"host peak {result['hostPeakWorkingSetMiB'] or 0:.0f} MiB")
-            if result["exitCode"] != 0 or result["timedOut"]:
-                print(f"ERROR: the run failed: {result['stderrTail'] or result['stdoutTail']}")
+            if result["exitCode"] != 0 or result["timedOut"] or failsOnGpuError(result):
+                print(f"ERROR: the run failed: {result['cudaError'] or result['stderrTail'] or result['stdoutTail']}")
                 return 1
             if result["outputProblems"]:
-                # UC1 exits 0 after a failed CUDA call: the outputs are the only evidence.
+                # A GPU failure patch 0004 does not see exits 0: the outputs are the evidence.
                 print(f"ERROR: the run exited 0 but its outputs are wrong: "
                       f"{'; '.join(result['outputProblems'])}")
                 return 1
@@ -546,6 +595,7 @@ def commandRun(arguments) -> int:
         "binary": str(binary.relative_to(REPOSITORY_ROOT)
                       if binary.is_relative_to(REPOSITORY_ROOT) else binary),
         "binarySha256": sha256(binary),
+        "productBuild": identity,
         "expectedOutputs": list(expected),
         "parameters": parameters,
         "environment": environment,
@@ -623,14 +673,29 @@ def tiledSvmDifference(output: Path, samples: int, lines: int, readBmp) -> float
 MAX_TILED_SVM_DIFFERENCE = 0.001
 
 
+def failureKind(result: dict) -> str:
+    """How a failed size run failed: a GPU error, silently, a timeout or another exit code."""
+    if result.get("timedOut"):
+        return "timed out"
+    tails = result.get("stderrTail", []) + result.get("stdoutTail", [])
+    if result.get("cudaError") or any(CUDA_ERROR_MARKER in line for line in tails):
+        return "GPU error"
+    if result.get("exitCode") not in (0, None):
+        return f"exit {result['exitCode']}"
+    return "silently"
+
+
 def commandSizes(arguments) -> int:
     readBmp = checkUc1Module().readBmp
+    identity = productBuildIdentity()
+    environment = deviceEnvironment(identity)
     inputModule, uc1Input = prepareConfiguredInput()
     source = prepareTrialFolder("sizes", PRODUCT_BINARY, readParameters(PRODUCT_PARAMETERS))
     ladder = [tuple(int(v) for v in size.split("x")) for size in arguments.sizes] or SIZE_LADDER
     state = machineState()
     print(f"Size ladder on {PRODUCT_BINARY.name}: {state['power']}, {state['powerScheme']}, "
           f"host memory free {state['hostMemoryFreeMiB']} MiB of {state['hostMemoryTotalMiB']}")
+    print(f"  build {identity.get('build')}, GPU {identity.get('device')}")
     results = []
     acquireLock()
     try:
@@ -644,20 +709,23 @@ def commandSizes(arguments) -> int:
                 for attempt in range(1, arguments.repeat + 1):
                     freeBefore = machineState()["hostMemoryFreeMiB"]
                     output = source / "output" / folder.name
-                    result = runUc1(source, PRODUCT_BINARY.name, folder, {}, SIZE_TIMEOUT_SEC)
+                    result = runUc1(source, PRODUCT_BINARY.name, folder, environment, SIZE_TIMEOUT_SEC)
                     problems = outputProblems(output, OUTPUTS, samples, lines, readBmp)
                     svmDifference = tiledSvmDifference(output, samples, lines, readBmp)
                     shutil.rmtree(output, ignore_errors=True)
                     wrong = svmDifference is None or svmDifference > MAX_TILED_SVM_DIFFERENCE
-                    failed = result["exitCode"] != 0 or result["timedOut"] or bool(problems) or wrong
+                    failed = (result["exitCode"] != 0 or result["timedOut"] or failsOnGpuError(result)
+                              or bool(problems) or wrong)
                     anyFailed = anyFailed or failed
                     result.update({"samples": samples, "lines": lines, "attempt": attempt,
                                    "cubeBytes": cubeBytes, "cubeWriteSec": writeSec, "failed": failed,
+                                   "failure": failureKind(result) if failed else None,
                                    "outputProblems": problems,
                                    "svmDifferenceFromTiledBaseline": svmDifference,
                                    "hostMemoryFreeMiBBefore": freeBefore})
                     results.append(result)
                     svmText = "not compared" if svmDifference is None else f"{svmDifference * 100:.4f} %"
+                    failText = f"; fails ({result['failure']})" if failed else ""
                     print(f"  {samples} x {lines} x {uc1Input.bands} ({cubeBytes / 2**30:.2f} GiB)"
                           f"{f' run {attempt}' if arguments.repeat > 1 else ''}: "
                           f"exit {result['exitCode']}{' (timed out)' if result['timedOut'] else ''}, "
@@ -666,7 +734,7 @@ def commandSizes(arguments) -> int:
                           f"peak {result['gpuPeakMiB']}), "
                           f"host peak {result['hostPeakWorkingSetMiB'] or 0:.0f} MiB "
                           f"(free before {freeBefore}), svm vs tiled baseline {svmText}"
-                          f"{', ' + '; '.join(problems) if problems else ''}")
+                          f"{', ' + '; '.join(problems) if problems else ''}{failText}")
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
                 shutil.rmtree(source / "output" / folder.name, ignore_errors=True)
@@ -682,7 +750,7 @@ def commandSizes(arguments) -> int:
     if arguments.repeat > 1:
         resultName += f"-x{arguments.repeat}"
     resultPath = RESULTS_ROOT / f"{resultName}.json"
-    resultPath.write_text(json.dumps({"command": " ".join(sys.argv), "machine": state,
+    resultPath.write_text(json.dumps({"command": " ".join(sys.argv), "uc1Build": identity, "machine": state,
                                       "measuredAt": time.strftime("%Y-%m-%d %H:%M:%S"),
                                       "sizes": results}, indent=2), encoding="utf-8")
     print(f"Tiled cubes deleted: {not CUBES_ROOT.exists()}. Results: {resultPath}")
@@ -772,6 +840,11 @@ def commandReport(arguments) -> int:
     for record in records:
         if "sizes" in record:
             print()
+            # Records written before SLIA-042 hold no build identity.
+            build = record.get("uc1Build") or {}
+            print(f"`{record.get('command', '')}`, {record.get('measuredAt', '')}, build "
+                  f"{build.get('build', 'not recorded')}, GPU {build.get('device', 'not recorded')}:")
+            print()
             print("| Size | Run | Cube GiB | Exit | Wall s | Time simulation ms | GPU idle MiB "
                   "| GPU peak MiB | Host MiB | Host free MiB | svm vs tiled baseline | Result |")
             print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
@@ -783,7 +856,7 @@ def commandReport(arguments) -> int:
                       f"{size['gpuIdleMiB']} | {size['gpuPeakMiB']} | "
                       f"{size['hostPeakWorkingSetMiB'] or 0:.0f} | {size['hostMemoryFreeMiBBefore']} | "
                       f"{'-' if svm is None else f'{svm * 100:.4f} %'} | "
-                      f"{'fails' if size['failed'] else 'runs'} |")
+                      f"{f'fails ({failureKind(size)})' if size['failed'] else 'runs'} |")
     return 0
 
 

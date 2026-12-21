@@ -423,6 +423,68 @@ model trained on another camera meeting the LCTF cube, recorded as such and not
 tuned away here (`SLIA-034` owns parameters and speed). `002-04` has no ground
 truth, so nothing here can say which pixels are right.
 
+## Patch 0004 - CUDA error exit
+
+`0004-cuda-error-exit.patch`, `main.cu`. Added in `SLIA-042`, 2026-12-20;
+revised 2026-12-21 after review to check the status the synchronisation itself
+returns.
+
+**What.** After `computingClassification` returns and `Time simulation` is
+printed, and before `imageRGB.bmp` is written, UC1 waits for the GPU
+(`cudaDeviceSynchronize`) and keeps the status it returns, then reads CUDA's
+last error (`cudaGetLastError`). The synchronisation's error is reported if
+there is one, otherwise the last error. On either it prints
+`Cuda Error: <cudaGetErrorString>` on stderr and exits 1. A run without a CUDA
+error is unchanged. The first version discarded the synchronisation's status
+and read only the last error. That most likely saw the same error, since the
+runtime records it, but it relied on that.
+
+`git apply` writes the patched files with CRLF line ends, although the patch
+and the vendored source are LF: `.gitattributes` marks every file `text=auto`,
+and on Windows Git then writes the native line end. This holds for patches
+0001 to 0003 too. nvcc compiles either, and the hash assertion compares with a
+reference patched the same way, so the build is unaffected; the comment in
+`build-uc1.ps1` that the files stay byte for byte what the patch describes is
+not accurate. Left as found.
+
+**Why.** UC1's own error checks, the 39 `checkCudaError(__LINE__)` calls in
+`functions_cuda.cu`, are commented out, and `main.cu` ends without a return
+statement. Out of GPU memory, UC1 carried on and exited 0, writing blank or
+single-colour images that SLIAFlow would have shown as a result
+(`uc1_performance.md`, size limit). Nothing in UC1 calls `cudaGetLastError`
+during a run, so one check at the end sees an earlier failure. The images
+written inside `computingClassification` (`pca`, `svm`, `knn`, `kmeans` in the
+intermediate build) still exist after such a run. SLIAFlow therefore fails a
+run on the `Cuda Error` line on either stream, whatever the exit code
+(`SLIAFlowUc1Run`).
+
+**Command and result.** `build-uc1.ps1 -Clean` (exit 0, the four patches
+applied, only the expected warnings, the source assertion passed; release binary
+962,048 bytes, intermediate 1,427,456 bytes), then:
+
+- `check-uc1.py`, exit 0: `pca`, `svm`, `knn` and `CalibratedImage_BIP`
+  identical to the hashes recorded on 2026-10-07; `kmeans.bmp` 0.0075 % and
+  `imageRGB.bmp` 0.0011 % of pixels from the saved run; the oracles, the band
+  guard, the short read and the missing weights as before. A run that succeeds
+  left no CUDA error behind.
+- `check-captures.py`, exit 0: 16 of 16 captures pass every step.
+- `measure-uc1.py sizes 2430x2430`, the size that failed silently before:
+  exit 1, `Cuda Error: an illegal memory access was encountered`. Most likely
+  (not traced) an allocation failed and a later kernel used the pointer it did
+  not get; that error is the one CUDA reports at the end. The repeated
+  measurement is in `uc1_performance.md`.
+
+The revised patch, 2026-12-21: `build-uc1.ps1 -Clean`, exit 0, build
+`5bbcb0d0c09a48ab`; `check-uc1.py`, exit 0, the four deterministic images
+identical to the recorded hashes, `kmeans.bmp` 0.0078 % and `imageRGB.bmp`
+0.0011 % from the saved run; `check-captures.py`, exit 0, 16 of 16;
+`measure-uc1.py sizes --repeat 3 2300x2300 2430x2430`, the same result as the
+first version (`uc1_performance.md`).
+
+`check-uc1.py` does not check this patch: it runs only cubes that succeed. The
+failing branch is checked by the size measurement, and SLIAFlow's handling of
+the line by `SLIAFlowTest` with a stand-in process.
+
 ## Speed and size
 
 `SLIA-034` measured UC1's speed on `002-04`, what build flags and parameters

@@ -39,12 +39,25 @@
     is never skipped. What each patch does and what it produced is recorded in
     `docs/development/uc1_changes.md`.
 
+    Before anything is cleaned or staged, the first GPU's compute capability
+    is read with `nvidia-smi`, and the build stops if it is below the target
+    (12.0) or cannot be read (SLIA-042). After a full build whose hash assertion
+    passed, `uc1-build-identity.txt` beside the staged tree records which build
+    this is (the build ID, from the patched source, the definitions, the target
+    and the GPU model), the UUID of the GPU checked, and the SHA-256 of each
+    binary built and of `parameters.txt`. SLIAFlow runs UC1 only on the build
+    its size limit was measured on, only while those files are the ones
+    recorded, and only on that GPU (`CUDA_VISIBLE_DEVICES`), as
+    `measure-uc1.py` and `check-captures.py` do.
+
 .PARAMETER Clean
     Delete the staged build root before staging. Removes previous run outputs
     along with the binary.
 
 .PARAMETER SkipBuild
     Stage, patch and run the hash assertion without invoking the compiler.
+    No build identity is written, so SLIAFlow does not run the staged build
+    until a full build has been made.
 
 .PARAMETER PatchDirectory
     The folder of `*.patch` files to apply. Defaults to
@@ -125,6 +138,16 @@ if ($Variant) {
 # RTX 5050, so there is no PTX-JIT fallback; the second -gencode emits PTX only
 # so the binary survives a future GPU change.
 $computeCapability = "120"
+$targetComputeCap = "$($computeCapability.Substring(0, $computeCapability.Length - 1)).$($computeCapability.Substring($computeCapability.Length - 1))"
+
+# SLIA-042. Which build this is, for SLIAFlow's measured size limit
+# (`UC1_SIZE_LIMIT` in SLIAFlowUc1Run.py): the patched source, the definitions,
+# the target and the GPU model make the build ID, which a rebuild of the same
+# source keeps. The binaries' own hashes would change at every rebuild, since
+# MSVC and nvcc output is not byte-reproducible, so they are recorded beside
+# the ID, not in it: they tie the identity to the files it was written for.
+$identityPath = Join-Path $stagedRoot "uc1-build-identity.txt"
+$parametersFileName = "parameters.txt"
 
 # The binaries this script builds. `Flags` is appended to the GUIDE section
 # 3.1-B release command line; for the intermediate build that is exactly the
@@ -184,6 +207,66 @@ function Stop-WithError {
 
     Write-Host "ERROR: $Message" -ForegroundColor Red
     exit 1
+}
+
+function Get-GpuDescription {
+    param([string]$Line)
+
+    # One line of `nvidia-smi --query-gpu=name,driver_version,compute_cap,
+    # memory.total,uuid --format=csv,noheader,nounits`.
+    $fields = @(($Line -split ",") | ForEach-Object { $_.Trim() })
+    if ($fields.Count -ne 5 -or $fields[2] -notmatch '^[0-9]+\.[0-9]+$' -or $fields[3] -notmatch '^[0-9]+$' -or
+        $fields[4] -notmatch '^GPU-[0-9A-Fa-f-]+$') {
+        Stop-WithError ("The GPU's compute capability and UUID could not be read from nvidia-smi ('$Line'). " +
+            "UC1 is built for compute capability $targetComputeCap and is not built without knowing the GPU can run it, " +
+            "and its runs are kept to that GPU by its UUID.")
+    }
+    return [PSCustomObject]@{
+        Name = $fields[0]
+        Driver = $fields[1]
+        ComputeCap = $fields[2]
+        MemoryMiB = $fields[3]
+        Uuid = $fields[4]
+    }
+}
+
+function Assert-GpuCanRunTarget {
+    param([PSCustomObject]$Gpu)
+
+    # sm_120 runs on compute capability 12.0 and the PTX on anything newer. A
+    # GPU below the target cannot run UC1's kernels at all.
+    if ([version]$Gpu.ComputeCap -lt [version]$targetComputeCap) {
+        Stop-WithError ("$($Gpu.Name) has compute capability $($Gpu.ComputeCap), below the $targetComputeCap " +
+            "this script builds UC1 for (sm_$computeCapability), so UC1's kernels could not run on it. " +
+            "Building for another GPU means changing `$computeCapability in this script, and then " +
+            "recording again the hashes check-uc1.py holds and the size limit SLIAFlow holds " +
+            "(docs/development/uc1_local_build.md). Nothing was staged or built.")
+    }
+}
+
+function Get-TreeDigest {
+    param([string]$Directory)
+
+    # SHA-256 over "<relative path> <file SHA-256>" lines in ordinal path order.
+    $root = (Resolve-Path -LiteralPath $Directory).Path
+    $lines = @(Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {
+        $relativePath = $_.FullName.Substring($root.Length).TrimStart('\').Replace('\', '/')
+        "$relativePath $((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+    })
+    [Array]::Sort($lines, [System.StringComparer]::Ordinal)
+    return Get-TextDigest -Text ($lines -join "`n")
+}
+
+function Get-TextDigest {
+    param([string]$Text)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+    } finally {
+        $sha.Dispose()
+    }
+    return -join ($bytes | ForEach-Object { $_.ToString("x2") })
 }
 
 function Get-VcVarsPath {
@@ -338,16 +421,33 @@ Write-Host "-- Toolchain --"
 if ($LASTEXITCODE -ne 0) {
     Stop-WithError "nvcc is not on PATH. Install the CUDA Toolkit or open a CUDA-enabled shell."
 }
-(& nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv 2>&1) |
-    ForEach-Object { Write-Host $_ }
-if ($LASTEXITCODE -ne 0) {
+$gpuLines = @(& nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total,uuid `
+    --format=csv,noheader,nounits 2>&1 | ForEach-Object { $_.ToString() })
+$gpuExitCode = $LASTEXITCODE
+if ($gpuExitCode -ne 0) {
+    $gpuLines | ForEach-Object { Write-Host $_ }
     Stop-WithError "nvidia-smi failed. The GPU or its driver is unavailable."
 }
+$gpu = Get-GpuDescription -Line ($gpuLines | Select-Object -First 1)
+Write-Host "GPU: $($gpu.Name), driver $($gpu.Driver), compute capability $($gpu.ComputeCap), $($gpu.MemoryMiB) MiB, $($gpu.Uuid)"
+if ($gpuLines.Count -gt 1) {
+    # CUDA's own device order need not be nvidia-smi's, so the GPU is recorded
+    # by UUID and every UC1 run is given that one alone (CUDA_VISIBLE_DEVICES).
+    Write-Host "  $($gpuLines.Count) GPUs found; the first one nvidia-smi lists is checked and recorded,"
+    Write-Host "  and SLIAFlow, measure-uc1.py and check-captures.py run UC1 on it alone."
+}
+Assert-GpuCanRunTarget -Gpu $gpu
 Write-Host ""
 
 if ($Clean -and (Test-Path -LiteralPath $stagedRoot -PathType Container)) {
     Write-Host "-- Cleaning $stagedRoot --"
     Remove-Item -LiteralPath $stagedRoot -Recurse -Force
+}
+# The identity says which build SLIAFlow's measured size limit belongs to, so
+# it is never left beside a tree that is being re-staged. It is written again
+# only after a full build whose source assertion passed.
+if (Test-Path -LiteralPath $identityPath -PathType Leaf) {
+    Remove-Item -LiteralPath $identityPath -Force
 }
 
 Write-Host "-- Staging --"
@@ -527,6 +627,35 @@ if ($allMismatches.Count -gt 0) {
 }
 
 Write-Host "  All staged files equal workspace\components plus the patches." -ForegroundColor Green
+Write-Host ""
+
+Write-Host "-- Build identity --"
+if ($SkipBuild) {
+    Write-Host "  None written: -SkipBuild built nothing, so the binaries are not known to be"
+    Write-Host "  this source's. SLIAFlow refuses to run UC1 until a full build writes one."
+} else {
+    $definesUsed = ($binaries | ForEach-Object { $_.Defines } | Select-Object -Unique) -join " | "
+    $identityFields = @(
+        "source = $(Get-TreeDigest -Directory $expectedSource)",
+        "defines = $definesUsed",
+        "target = sm_$computeCapability",
+        "gpu = $($gpu.Name), $($gpu.MemoryMiB) MiB"
+    )
+    $buildIdentity = (Get-TextDigest -Text ($identityFields -join "`n")).Substring(0, 16)
+    # Not part of the build ID: which GPU, of this model, UC1 is to run on, and
+    # the files this identity was written beside.
+    $fileLines = @($binaries | ForEach-Object {
+        "$($_.Name) = $((Get-FileHash -LiteralPath (Join-Path $stagedSource $_.Name) -Algorithm SHA256).Hash.ToLowerInvariant())"
+    })
+    $fileLines += "$parametersFileName = $((Get-FileHash -LiteralPath (Join-Path $stagedSource $parametersFileName) -Algorithm SHA256).Hash.ToLowerInvariant())"
+    $identityLines = @("build = $buildIdentity") + $identityFields + @("device = $($gpu.Uuid)") + $fileLines
+    Set-Content -LiteralPath $identityPath -Value $identityLines -Encoding ASCII
+    $identityLines | ForEach-Object { Write-Host "  $_" }
+    Write-Host "  Written to $identityPath"
+    Write-Host "  SLIAFlow runs UC1 only on the build its size limit was measured on"
+    Write-Host "  (UC1_SIZE_LIMIT in SLIAFlowUc1Run.py; docs/development/uc1_performance.md),"
+    Write-Host "  only while the files above are unchanged, and only on GPU $($gpu.Uuid)."
+}
 Write-Host ""
 if ($Variant) {
     Write-Host "Variant $Variant ($($binaries[0].Name), $Defines) is in $stagedSource."

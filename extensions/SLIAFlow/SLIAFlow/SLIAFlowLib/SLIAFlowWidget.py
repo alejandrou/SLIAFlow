@@ -820,11 +820,21 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # Refused before anything is frozen or saved.
             self._setStatus(self.CAPTURE_NO_RECEIVED_CUBE_STATUS)
             return
+        if self._cubeSourceIsApp():
+            # SLIA-042: a cube larger than UC1 was measured to run on the build
+            # in use, or a build without a measured size, is refused here as
+            # one on disk is, before anything is frozen, saved or started.
+            try:
+                self.logic.assertReceivedCubeFitsUc1(self.logic.receivedCubeNode())
+            except Uc1RunError as error:
+                self._setStatus(self.CAPTURE_FAILED_STATUS.format(message=error))
+                return
         if not self._cubeSourceIsApp():
             # SLIA-040: the chosen capture is the one this Capture reads. One
             # UC1 cannot run on (gone from input/, a bad cube, a name or path
-            # it cannot take) is refused before anything is frozen, saved or
-            # started, with the reason a run would give.
+            # it cannot take, a size over the one measured on the UC1 build) is
+            # refused before anything is frozen, saved or started, with the
+            # reason a run would give.
             try:
                 self.logic.loadConfiguredUc1Input()
             except CalibratedCubeError as error:

@@ -1117,6 +1117,53 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
 
     # SLIA-033: where SLIAFlow writes the cube UC1 reads, under the staged build.
     UC1_INPUT_RELATIVE_PATH = Path("build") / "uc1" / "UC1" / "input"
+    # SLIA-042: the file build-uc1.ps1 writes beside the staged tree, and the
+    # GPU the fixture's identity names, by its nvidia-smi UUID.
+    UC1_BUILD_IDENTITY_FILE_NAME = "uc1-build-identity.txt"
+    UC1_FIXTURE_DEVICE = "GPU-00000000-1111-2222-3333-444444444444"
+    # The fixture cube is 4 samples x 3 lines.
+    FIXTURE_CUBE_PIXELS = 12
+
+    def _uc1SizeLimitBelow(self, pixels: int):
+        """Patch UC1_SIZE_LIMIT, on the same build, to one pixel under `pixels`."""
+        from unittest import mock
+
+        uc1Run = self._helperModule("SLIAFlowUc1Run")
+        lowered = uc1Run.Uc1SizeLimit(build=uc1Run.UC1_SIZE_LIMIT.build, maxPixels=pixels - 1,
+                                      measured="a test measurement")
+        return mock.patch.object(uc1Run, "UC1_SIZE_LIMIT", lowered)
+
+    def _assertCaptureRefusedBeforeFreezing(self, session, fragments) -> None:
+        widget = session["widget"]
+        self.assertFalse(widget.captureInProgress, widget.ui.statusLabel.text)
+        self.assertFalse(widget.liveViewFrozen)
+        self.assertEqual(session["processes"], [], "A process was started for a refused capture")
+        self.assertEqual(list(Path(session["captures"]).glob("*.png")), [], "A snapshot was saved")
+        for fragment in fragments:
+            self.assertIn(fragment, widget.ui.statusLabel.text)
+
+    def _writeFixtureIdentity(self, buildRoot, *, build=None, device=None) -> None:
+        """Write uc1-build-identity.txt as build-uc1.ps1 does, for the staged files as they are.
+
+        `build` defaults to the build the size limit was measured on; `device=""`
+        leaves the device line out.
+        """
+        import hashlib
+
+        buildRoot = Path(buildRoot)
+        source = buildRoot / "gpu_single_bsq" / "source"
+        if build is None:
+            build = self._helperModule("SLIAFlowUc1Run").UC1_SIZE_LIMIT.build
+        if device is None:
+            device = self.UC1_FIXTURE_DEVICE
+        lines = [f"build = {build}", "source = test fixture", "target = sm_120"]
+        if device:
+            lines.append(f"device = {device}")
+        for fileName in ("stratum.opt.intermediate.exe", "parameters.txt"):
+            digest = hashlib.sha256((source / fileName).read_bytes()).hexdigest()
+            lines.append(f"{fileName} = {digest}")
+        (buildRoot / self.UC1_BUILD_IDENTITY_FILE_NAME).write_text(
+            "\n".join(lines) + "\n", encoding="ascii")
 
     def _makeFixtureRepository(self, root: Path, *, cube=True) -> dict:
         """A repository-shaped placeholder tree: markers, the calibrated cube, staged build.
@@ -1135,10 +1182,14 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         source = buildRoot / "gpu_single_bsq" / "source"
         (source / "output" / "rgb").mkdir(parents=True)
         (source / "stratum.opt.intermediate.exe").write_bytes(b"test fixture, never run")
+        (source / "parameters.txt").write_text("test fixture\n", encoding="ascii")
         model = buildRoot / "svm_model"
         model.mkdir(parents=True)
         for fileName, size in self.UC1_MODEL_FILE_SIZES.items():
             (model / fileName).write_bytes(b"\0" * size)
+        # SLIA-042: the build the size limit was measured on, as build-uc1.ps1
+        # records it.
+        self._writeFixtureIdentity(buildRoot)
         return {
             "root": root,
             "cubeFolder": cubeFolder,
@@ -1207,6 +1258,7 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             self.program = None
             self.arguments = None
             self.workingDirectory = None
+            self.environment = None
             self.started = False
             self.killed = False
             self.waitedMs = None
@@ -1225,6 +1277,9 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
 
         def setWorkingDirectory(self, directory) -> None:
             self.workingDirectory = directory
+
+        def setProcessEnvironment(self, environment) -> None:
+            self.environment = environment
 
         def setProcessChannelMode(self, mode) -> None:
             pass
@@ -2123,6 +2178,13 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                 self.assertEqual(Path(process.workingDirectory), fixture["source"])
                 for shell in ("cmd", "powershell", "pwsh", "bash", "/c"):
                     self.assertNotIn(shell, str(process.program).lower())
+                # SLIA-042: UC1 sees only the GPU the build was checked and
+                # measured on, whatever CUDA would pick by itself.
+                self.assertIsNotNone(process.environment, "UC1 was not pinned to the build's GPU")
+                self.assertEqual(process.environment.value("CUDA_VISIBLE_DEVICES"),
+                                 self.UC1_FIXTURE_DEVICE)
+                self.assertTrue(process.environment.contains("PATH"),
+                                "UC1's environment lost the rest of Slicer's")
                 self.assertTrue(fixture["lock"].is_file(), "The lock is not held during the run")
                 self.assertTrue((fixture["source"] / "output" / "rgb").is_dir())
                 self.assertFalse(leftover.exists(), "A previous run's output was not cleared")
@@ -2166,6 +2228,38 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                 refused("128", header=header)
                 self.assertFalse((root / self.UC1_INPUT_RELATIVE_PATH / ("c" * 90)).exists(),
                                  "The cube was written for a run that was refused")
+
+            # SLIA-042: a run started by any route is held to the measured size.
+            with self.subTest(defect="cube over the measured size"), \
+                    self._uc1SizeLimitBelow(self.FIXTURE_CUBE_PIXELS):
+                refused(f"{self.FIXTURE_CUBE_PIXELS - 1} pixels")
+
+            with self.subTest(defect="build without an identity"):
+                identity = fixture["buildRoot"] / self.UC1_BUILD_IDENTITY_FILE_NAME
+                saved = identity.read_bytes()
+                identity.unlink()
+                refused(self.UC1_BUILD_IDENTITY_FILE_NAME)
+                identity.write_bytes(saved)
+
+            # The identity names the measured build only while the files it
+            # was written for are the ones staged.
+            for label, path in (("replaced executable", fixture["executable"]),
+                                ("changed parameters", fixture["source"] / "parameters.txt")):
+                with self.subTest(defect=label):
+                    saved = path.read_bytes()
+                    path.write_bytes(saved + b"changed\n")
+                    refused(path.name)
+                    path.write_bytes(saved)
+
+            with self.subTest(defect="identity without a device"):
+                saved = identity.read_bytes()
+                self._writeFixtureIdentity(fixture["buildRoot"], device="")
+                refused("GPU")
+                identity.write_bytes(saved)
+
+            with self.subTest(defect="none, after the defects were undone"):
+                case = self._describeUc1Input(fixture["calibratedHeader"], fixture["buildRoot"])
+                uc1Run.Uc1Build(fixture["buildRoot"]).assertRunnable(case)
 
     def test_uc1RunRefusesWhileLockIsHeld(self) -> None:
         uc1Run = self._helperModule("SLIAFlowUc1Run")
@@ -2341,16 +2435,31 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         with self._fixtureDirectory() as root:
             fixture = self._makeFixtureRepository(root)
             scenarios = {
-                "nonzero exit": (lambda process: process.emitFinished(3), "3"),
-                "crash": (lambda process: process.emitFinished(0, crashed=True), "crash"),
-                "failed to start": (lambda process: process.emitFailedToStart(), "start"),
+                "nonzero exit": (lambda process: process.emitFinished(3), ("3",)),
+                "crash": (lambda process: process.emitFinished(0, crashed=True), ("crash",)),
+                "failed to start": (lambda process: process.emitFailedToStart(), ("start",)),
                 "path too long": (
                     lambda process: (process.emitOutput(stderr=b"Path too long\n"),
                                      process.emitFinished(0)),
-                    "Path too long",
+                    ("Path too long",),
+                ),
+                # SLIA-042. Patch 0004 prints the line on stderr and exits 1;
+                # UC1's own checkCudaError prints on stdout and the run exits 0.
+                # Either way the reason is the GPU error, with UC1's line.
+                "GPU error, exit 1": (
+                    lambda process: (process.emitOutput(stderr=b"Cuda Error: out of memory\n"),
+                                     process.emitFinished(1)),
+                    ("GPU error", "Cuda Error: out of memory"),
+                ),
+                "GPU error on stdout, exit 0": (
+                    lambda process: (process.emitOutput(
+                        stdout=b"Time simulation ---> 1.0 ms\n"
+                               b"Cuda Error: an illegal memory access was encountered in line 12 \n"),
+                        process.emitFinished(0)),
+                    ("GPU error", "Cuda Error: an illegal memory access was encountered in line 12"),
                 ),
             }
-            for label, (finish, fragment) in scenarios.items():
+            for label, (finish, fragments) in scenarios.items():
                 with self.subTest(scenario=label):
                     run, case, build, processes, results = self._startRun(fixture)
                     run.start()
@@ -2360,7 +2469,8 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                     finish(processes[0])
                     self.assertEqual(len(results), 1)
                     self.assertFalse(results[0].success)
-                    self.assertIn(fragment.lower(), results[0].message.lower())
+                    for fragment in fragments:
+                        self.assertIn(fragment.lower(), results[0].message.lower())
                     self.assertIsNone(results[0].outputs)
                     self.assertFalse(run.running)
                     self.assertFalse(fixture["lock"].exists())
@@ -2851,6 +2961,73 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             self.assertIn(self.RESULT_STATUS_FORMAT.format(case=case.name),
                           widget.ui.resultStatusLabel.text)
             self.assertEqual(widget.staleResultLine(), "")
+
+    def test_cudaErrorEndsCaptureAndKeepsPreviousResult(self) -> None:
+        """SLIA-042: a run that reports a GPU error is a failure even when it exits 0."""
+        with self._captureSession() as session:
+            widget = session["widget"]
+            self._startFakeCamera(session)
+            self._showFrame(session, 30)
+            widget._onCaptureClicked()
+            self._finishCapture(session, seed=1)
+            shown = np.array(slicer.util.arrayFromVolume(widget.logic.outputNode("imageRGB.bmp")))
+
+            widget._onCaptureClicked()
+            session["processes"][-1].emitOutput(stdout=b"Cuda Error: out of memory in line 7 \n")
+            # Fresh, valid images of the right size: only the error line fails the run.
+            self._finishCapture(session, seed=2, exitCode=0)
+            self.assertFalse(widget.captureInProgress)
+            self.assertIn("Cuda Error: out of memory", widget.ui.statusLabel.text)
+            self.assertIn(self.STALE_STATUS_FRAGMENT, widget.ui.resultStatusLabel.text)
+            self.assertEqual(widget.staleResultLine(), self.STALE_RESULT_LINE)
+            np.testing.assert_array_equal(
+                slicer.util.arrayFromVolume(widget.logic.outputNode("imageRGB.bmp")), shown,
+                "The failed run's images replaced the previous result")
+
+    def test_cubeOverTheUc1SizeLimitIsRefusedBeforeFreezing(self) -> None:
+        """SLIA-042: a cube over the size measured on the build in use is refused, saying why."""
+        fragments = ("3 lines x 4 samples", f"{self.FIXTURE_CUBE_PIXELS} pixels",
+                     f"{self.FIXTURE_CUBE_PIXELS - 1} pixels", "a test measurement")
+        with self.subTest(cube="on disk"), self._captureSession(uc2=True) as session, \
+                self._uc1SizeLimitBelow(self.FIXTURE_CUBE_PIXELS):
+            widget = session["widget"]
+            self._startFakeCamera(session)
+            self._showFrame(session, 10)
+            widget._onCaptureClicked()
+            self._assertCaptureRefusedBeforeFreezing(session, fragments)
+        with self.subTest(cube="received"), self._appSourceCaptureSession(uc2=True) as session, \
+                self._uc1SizeLimitBelow(self.FIXTURE_CUBE_PIXELS):
+            self._captureReceivedCube(session, self._floatCubeValues(109))
+            self._assertCaptureRefusedBeforeFreezing(session, fragments)
+            self.assertFalse((session["runFolder"] / "LCTF_Calibrated_Cube_Single.dat").exists(),
+                             "The received cube was written for a refused capture")
+
+    def test_uc1SizeLimitBelongsToTheMeasuredBuild(self) -> None:
+        """SLIA-042: a build other than the one the limit was measured on is refused."""
+        uc1Run = self._helperModule("SLIAFlowUc1Run")
+        measured = uc1Run.UC1_SIZE_LIMIT.build
+        with self._captureSession(uc2=True) as session:
+            widget = session["widget"]
+            identity = Path(session["buildRoot"]) / self.UC1_BUILD_IDENTITY_FILE_NAME
+            self._startFakeCamera(session)
+            self._showFrame(session, 10)
+            builds = (
+                ("no identity", None,
+                 (self.UC1_BUILD_IDENTITY_FILE_NAME, "build-uc1.ps1")),
+                ("another build", "0123456789abcdef",
+                 ("0123456789abcdef", measured, "measure-uc1.py")),
+            )
+            for label, build, fragments in builds:
+                with self.subTest(build=label):
+                    identity.unlink(missing_ok=True)
+                    if build is not None:
+                        self._writeFixtureIdentity(session["buildRoot"], build=build)
+                    widget._onCaptureClicked()
+                    self._assertCaptureRefusedBeforeFreezing(session, fragments)
+
+            self._writeFixtureIdentity(session["buildRoot"])
+            widget._onCaptureClicked()
+            self._assertCaptureRuns(widget)
 
     def test_cleanupKillsOwnedRunAndReleasesLock(self) -> None:
         for label in ("scene close", "module exit"):
@@ -3596,6 +3773,22 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             node = widget.logic.cubeNode()
             self.assertIsNotNone(node, "A refused UC1 case kept the cube off the panel")
             self.assertEqual(node.GetAttribute("SLIAFlow.CaptureId"), widget._captureId)
+
+    def test_uc1FilesUnlikeTheirIdentityRefuseTheRunAndShowTheCube(self) -> None:
+        """SLIA-042: the measured build's name does not carry over to files rebuilt or edited since."""
+        for fileName in ("stratum.opt.intermediate.exe", "parameters.txt"):
+            with self.subTest(changed=fileName), self._captureSession() as session:
+                widget = session["widget"]
+                self._startFakeCamera(session)
+                path = Path(session["buildRoot"]) / "gpu_single_bsq" / "source" / fileName
+                path.write_bytes(path.read_bytes() + b"rebuilt or edited since\n")
+                self._showFrame(session, 30)
+                widget._onCaptureClicked()
+                status = widget.ui.statusLabel.text
+                for fragment in (fileName, self.UC1_BUILD_IDENTITY_FILE_NAME, "build-uc1.ps1"):
+                    self.assertIn(fragment, status)
+                self.assertEqual(session["processes"], [], "UC1 started on files it was not measured with")
+                self.assertIsNotNone(widget.logic.cubeNode(), "A refused UC1 run kept the cube off the panel")
 
     @contextlib.contextmanager
     def _capturedPresentation(self, *, finish=True, prepare=None):

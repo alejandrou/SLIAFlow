@@ -29,8 +29,8 @@ Each capture goes through four steps:
 
 | Step | PASS means |
 | --- | --- |
-| Cube | SLIAFlow's own checks accept the cube: its header path is under 260 characters, its ID is ASCII, UC1's paths for it are under 128 characters, the header and data agree (float32, BSQ, byte order 0, no header offset, size), the wavelengths are in nanometres, one number per band, and they are the LCTF grid, 109 bands at 460-1000 nm, that UC1's band mapping is defined for (`ADR-0004` decisions 4 and 6). The check makes the module's own checks on Capture (`loadCalibratedCube`, `describeUc1Input`, `assertUc1PathsFit`), so a FAIL here is a capture SLIAFlow refuses before freezing LiveView, with the same reason |
-| UC1 | SLIAFlow's own writer maps the cube onto UC1's 93 bands, re-reading it before and after the copy as before a run (`writeUc1Input`); what it wrote is byte for byte the mapping `uc_oracles.py` restates from the cube's header; and UC1, given it, exits 0 within SLIAFlow's 60 s timeout and writes its six images at the cube's size |
+| Cube | SLIAFlow's own checks accept the cube: its header path is under 260 characters, its ID is ASCII, UC1's paths for it are under 128 characters, the header and data agree (float32, BSQ, byte order 0, no header offset, size), the wavelengths are in nanometres, one number per band, and they are the LCTF grid, 109 bands at 460-1000 nm, that UC1's band mapping is defined for (`ADR-0004` decisions 4 and 6), and its lines x samples are no more than UC1 was measured to run on the staged build, which must be the build that limit was measured on (`SLIA-042`). The check makes the module's own checks on Capture (`loadCalibratedCube`, `describeUc1Input`, `assertUc1PathsFit`, `assertUc1SizeFits`), so a FAIL here is a capture SLIAFlow refuses before freezing LiveView, with the same reason |
+| UC1 | SLIAFlow's own writer maps the cube onto UC1's 93 bands, re-reading it before and after the copy as before a run (`writeUc1Input`); what it wrote is byte for byte the mapping `uc_oracles.py` restates from the cube's header; and UC1, given it, exits 0 within SLIAFlow's 60 s timeout, prints no `Cuda Error`, and writes its six images at the cube's size |
 | UC1 oracles | `CalibratedImage_BIP.bmp` is byte for byte the image predicted from the cube, and `pca.bmp` is within one grey level of NumPy's first principal component |
 | UC2 | SLIAFlow's own checks before a UC2 run pass (file names, patch 0002's fixed bands at 480, 540 and 710 nm, path lengths), and UC2 writes its map, under the name SLIAFlow looks for, at the cube's size within SLIAFlow's 30 s timeout, pixel-identical to a NumPy replica of its steps |
 
@@ -40,6 +40,23 @@ so its classes on these cubes show what the pipeline does, not whether it is
 right (`ADR-0004` decision 5). No capture has a labelling to compare with.
 K-means outputs vary from run to run, so only their size is checked; the
 recorded hashes of one cube stay with `check-uc1.py` and `check-uc2.py`.
+
+## Result, 2026-12-20
+
+Checked again on 2026-12-20 for `SLIA-042`, with UC1 patch 0004 and the Cube
+step's size check: 16 of 16 captures pass every step. Every capture is 1.2 to
+1.4 million pixels, far under the 5.29 million limit. UC1 took 3.5 to 5.5 s per
+capture and UC2 0.5 to 0.9 s, slower than in October because the laptop was
+busy that day (`uc1_performance.md`). Run again on 2026-12-21 with the laptop
+less busy: 16 of 16 pass, UC1 2.0 to 2.7 s and UC2 0.2 to 0.5 s. Run again
+the same day on build `5bbcb0d0c09a48ab`, after the review changes (patch 0004
+revised, UC1 kept to the build's GPU, the staged files checked against the
+identity): 16 of 16 pass, UC1 2.0 to 2.8 s, UC2 0.2 to 0.3 s. The per-capture
+tables are in the `SLIA-042` task card.
+
+The size limit is a capacity limit of UC1 on this GPU, not a shape assumption.
+`ADR-0006` decision 2 still holds: any lines and samples are read from the
+header. A capture over the limit is listed and says why, as decision 3 requires.
 
 ## Result, 2026-10-09
 
@@ -88,6 +105,10 @@ to the cause:
 | Cube: wavelengths missing, not numbers, not one per band, or not in nanometres | A header edited by hand or written by another tool | Ask IUMA for the header as their calibration writes it; do not edit it here |
 | Cube: not on the LCTF grid | Another filter range or step | The band mapping is defined for this grid only (`ADR-0004` decision 4); another grid needs a new mapping, decided by the owner in a new ADR |
 | UC1: SLIAFlow's mapped cube is not the expected mapping | A change to `SLIAFlowUc1Input`'s writer or band mapping | Compare the change with `ADR-0004` decision 4 and `uc1_changes.md`; the reason names the first band that differs. Change the writer, not the oracle, unless the mapping itself was decided again in an ADR |
+| Cube: larger than UC1 was measured to run | A cube over 2300 x 2300 pixels (5,290,000), for example the camera's full 4096 x 2160 frame. Out of GPU memory, UC1 ends in a GPU error (`uc1_performance.md`) | Not a fault of the capture. A smaller or cropped cube, or the measured parameter changes in `uc1_performance.md`, decided by the owner or the partners; or a GPU with more memory, measured again |
+| Cube: the UC1 build has no measured size, or is not the build it was measured on | `uc1-build-identity.txt` is missing (a build that failed, or `build-uc1.ps1 -SkipBuild`), or a patch, definition, target or GPU changed | Rebuild with `build-uc1.ps1`. If the identity it prints is new, measure it with `measure-uc1.py sizes` and record the limit in `UC1_SIZE_LIMIT` (`uc1_performance.md`) |
+| UC1: an executable or parameters.txt that is not the one the identity records | A binary rebuilt or copied in by hand, or `parameters.txt` edited, after `build-uc1.ps1` wrote `uc1-build-identity.txt`; or an identity written before 2026-12-21, without these hashes | Rebuild with `build-uc1.ps1`. SLIAFlow refuses the run and still shows the cube |
+| UC1: `Cuda Error` | A GPU call failed during the run, most likely out of GPU memory; patch 0004 makes UC1 exit 1 with the line | As for a cube over the size limit; a capture under it that fails this way means the limit or the GPU's free memory changed: measure again |
 | UC1: timeout or nonzero exit | GPU memory on a much larger cube, or a driver fault | `uc1_performance.md` gives this laptop's size limit; a smaller or cropped cube, or the measured parameter changes there, decided by the owner |
 | UC1 oracles | A changed UC1 build, GPU or driver | Rebuild with `build-uc1.ps1` and run `check-uc1.py`; record again only after review (`uc1_changes.md`) |
 | UC2 | Other fixed bands, or other file names | UC2 reads bands 4, 16 and 50 and the names `LCTF_Calibrated_Cube_Single.*` (`uc2_changes.md`); a capture with other names needs them as delivered by IUMA |

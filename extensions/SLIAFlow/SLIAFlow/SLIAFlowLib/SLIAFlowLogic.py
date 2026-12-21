@@ -50,6 +50,7 @@ from .SLIAFlowUc1Run import (
     Uc1Run,
     Uc1RunError,
     assertUc1PathsFit,
+    assertUc1SizeFits,
     findRepositoryRoot,
 )
 from .SLIAFlowUc2Run import (
@@ -574,7 +575,8 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
 
         The configured calibrated cube, checked as for the HS Cube panel and
         then against the band mapping UC1 is run with (ADR-0004 decisions 4
-        and 6), and with the paths UC1 is given short enough for it. Nothing
+        and 6), with the paths UC1 is given short enough for it, and no larger
+        than UC1 was measured to run on the build in use (SLIA-042). Nothing
         is written until the run starts.
         """
         header = self.calibratedCubeHeader
@@ -582,6 +584,7 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
             uc1Input = describeUc1Input(self.loadConfiguredCalibratedCube(),
                                         self.uc1Build.inputDirectory)
             assertUc1PathsFit(uc1Input)
+            assertUc1SizeFits(self.uc1Build, uc1Input.name, uc1Input.samples, uc1Input.lines)
             return uc1Input
         except (CalibratedCubeError, Uc1RunError) as error:
             raise CalibratedCubeError(
@@ -1186,6 +1189,15 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
             partialData.unlink(missing_ok=True)
             partialHeader.unlink(missing_ok=True)
         return loadCalibratedCube(headerPath)
+
+    def assertReceivedCubeFitsUc1(self, node) -> None:
+        """Refuse a received cube larger than UC1 was measured to run, before Capture freezes.
+
+        SLIA-042. Read from the volume's dimensions, without copying the cube.
+        Raises Uc1RunError, saying why.
+        """
+        samples, lines, _bands = node.GetImageData().GetDimensions()
+        assertUc1SizeFits(self.uc1Build, RECEIVED_CUBE_NAME, samples, lines)
 
     def removeReceivedRunCube(self) -> None:
         """Delete the received cube written for a run, if there is one."""
