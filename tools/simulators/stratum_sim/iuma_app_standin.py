@@ -12,7 +12,8 @@ docs/hardware/acquisition_app_and_hardware.md section 4):
   band as the sub-volume at offset (0, 0, band - 1).
 
 By default the bands go out at header version 2 with the stand-in's metadata,
-so that its data stays marked simulated. `--app-header` sends header version 1,
+so that its data stays marked simulated, and with a capture ID of its own, new
+for each cube (SLIA-047). `--app-header` sends header version 1,
 no metadata and timestamp 0, exactly as the app does. The cube is IUMA's
 calibrated float32 cube, or a uint16 cube such as the raw cube the app sends
 today.
@@ -33,6 +34,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +53,7 @@ DEFAULT_CUBE_HEADER = (REPOSITORY_ROOT / "input" / "S-N-002-04" / "S-N-002-04"
 DEFAULT_FRAME_RATE = 10.0
 DEFAULT_BAND_INTERVAL_SEC = 0.1
 DEFAULT_CUBE_INTERVAL_SEC = 30.0
+HS_CUBE_SEND_PROGRESS_TIMEOUT_SEC = 5.0
 
 # The colour preview uses the bands nearest these as red, green and blue, as the
 # HS Cube panel's own preview does, with reflectance 0 to 1 mapped to 0 to 255.
@@ -215,17 +218,23 @@ class StandIn:
                  frameRate: float = DEFAULT_FRAME_RATE,
                  bandInterval: float = DEFAULT_BAND_INTERVAL_SEC,
                  cubeInterval: float = DEFAULT_CUBE_INTERVAL_SEC,
-                 dropBands=(), appHeader: bool = False, report=None) -> None:
+                 dropBands=(), appHeader: bool = False, cubeCount: int | None = None,
+                 report=None) -> None:
         if frameRate <= 0:
             raise ValueError("The frame rate must be positive.")
         if bandInterval < 0 or cubeInterval < 0:
             raise ValueError("Intervals cannot be negative.")
+        if cubeCount is not None and cubeCount < 1:
+            raise ValueError("The cube count must be at least 1.")
         self.cube = cube
         self.basePort = basePort
         self.frameInterval = 1.0 / frameRate
         self.bandInterval = bandInterval
         self.cubeInterval = cubeInterval
         self.dropBands = frozenset(dropBands)
+        # The cubes to send in all, each begun once whether or not it was
+        # sent whole, or None to send cubes until stopped (SLIA-047 review).
+        self.cubeCount = cubeCount
         # Header version 1, no metadata and timestamp 0, as the app sends.
         self.appHeader = appHeader
         self._report = report or (lambda line: None)
@@ -248,7 +257,10 @@ class StandIn:
         )
         try:
             for deviceName, feed in feeds:
-                server = igtl_transport.ImageStreamServer(port=self.portOf(deviceName))
+                timeout = (HS_CUBE_SEND_PROGRESS_TIMEOUT_SEC
+                           if deviceName == contract.HS_CUBE_DEVICE_NAME else None)
+                server = igtl_transport.ImageStreamServer(
+                    port=self.portOf(deviceName), sendProgressTimeoutSec=timeout)
                 server.start()
                 self._servers.append(server)
                 thread = threading.Thread(target=feed, args=(server,), name=deviceName,
@@ -297,16 +309,35 @@ class StandIn:
                 server.sendImage(image, deviceName, metadata)
 
     def _waitForClient(self, server) -> bool:
-        while not server.isConnected:
-            if self._stopRequested.wait(POLL_SEC):
-                return False
-        return True
+        """Wait for a client; False once a stop is asked, even with a client still connected.
+
+        With `--cube-interval 0` nothing else waits between cubes, so a stop
+        that found a client connected used to spin here until the server closed.
+        """
+        while not self._stopRequested.is_set():
+            if server.isConnected:
+                return True
+            self._stopRequested.wait(POLL_SEC)
+        return False
 
     def _sendCubes(self, server) -> None:
         cube = self.cube
+        begun = 0
         while self._waitForClient(server):
-            self._report(f"HsCube: a client connected; sending cube {cube.name}, "
-                         f"{cube.bandCount} bands.")
+            if self.cubeCount is not None and begun >= self.cubeCount:
+                self._report(f"HsCube: began the {self.cubeCount} cube(s) asked for; "
+                             "sending no more.")
+                self._stopRequested.wait()
+                return
+            begun += 1
+            # A new ID for each cube sent, even of the same capture: each send
+            # stands for a new acquisition (contract section 5).
+            senderCaptureId = None if self.appHeader else uuid.uuid4().hex
+            line = (f"HsCube: a client connected; sending cube {cube.name}, "
+                    f"{cube.bandCount} bands")
+            if senderCaptureId is not None:
+                line += f", sender capture ID {senderCaptureId}"
+            self._report(line + ".")
             sent = []
             for index in range(cube.bandCount):
                 bandNumber = index + 1
@@ -318,7 +349,7 @@ class StandIn:
                     form = {"metadata": {}, "headerVersion": 1, "timestamp": 0.0}
                 else:
                     form = {"metadata": contract.hsCubeBandMetadata(
-                        self._detail, bandNumber, cube.wavelengths[index])}
+                        self._detail, bandNumber, cube.wavelengths[index], senderCaptureId)}
                 writtenBefore = server.writtenMessageCount
                 if not (server.sendImageSlab(
                             numpy.ascontiguousarray(cube.bands[index]),
@@ -385,6 +416,9 @@ def _parseArguments(argv):
                         help="send HsCube bands at header version 1 without metadata and with "
                              "timestamp 0, as IUMA's app does; the data is then not marked "
                              "simulated on the wire")
+    parser.add_argument("--cube-count", type=int, default=None,
+                        help="send this many HsCube cubes in all, each begun once even if a "
+                             "client leaves during it, then none (default: until stopped)")
     parser.add_argument("--duration", type=float, default=None,
                         help="stop after this many seconds (default: until Ctrl+C)")
     return parser.parse_args(argv)
@@ -402,6 +436,9 @@ def main(argv=None) -> int:
     except (ValueError, OSError) as error:
         print(f"ERROR: {error}")
         return 2
+    if arguments.cube_count is not None and arguments.cube_count < 1:
+        print("ERROR: --cube-count must be at least 1.")
+        return 2
     outside = sorted(band for band in dropBands if band > cube.bandCount)
     if outside:
         print(f"ERROR: the cube has {cube.bandCount} bands; there is no band "
@@ -418,7 +455,8 @@ def main(argv=None) -> int:
     standIn = StandIn(cube, basePort=arguments.base_port, frameRate=arguments.frame_rate,
                       bandInterval=arguments.band_interval,
                       cubeInterval=arguments.cube_interval, dropBands=dropBands,
-                      appHeader=arguments.app_header, report=print)
+                      appHeader=arguments.app_header, cubeCount=arguments.cube_count,
+                      report=print)
     try:
         standIn.start()
     except igtl_transport.PortRefusedError as refusal:

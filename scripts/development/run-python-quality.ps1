@@ -12,15 +12,16 @@ $ErrorActionPreference = "Stop"
 
 $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
 
-# Three targets. The Slicer module is checked against the root `pyproject.toml`.
-# The development scripts and the stand-in simulators have their own
-# `ruff.toml`, which pins `py310` because they run under the repository `.venv`
-# rather than inside Slicer's interpreter. `measure-capture.py` does run inside
+# Four targets. The Slicer module is checked against the root `pyproject.toml`.
+# The development scripts, the stand-in simulators and the processing side
+# (SLIA-047) have their own `ruff.toml`, which pins `py310` because they run
+# under the repository `.venv` rather than inside Slicer's interpreter. `measure-capture.py` does run inside
 # Slicer (3.12), so `py310` is the lower bound for its folder.
 $analysisTargets = @(
     "extensions/SLIAFlow/SLIAFlow",
     "scripts/development",
-    "tools/simulators"
+    "tools/simulators",
+    "tools/processing"
 )
 
 # Prefer the repository-local virtual environment over PATH. A PATH-only lookup

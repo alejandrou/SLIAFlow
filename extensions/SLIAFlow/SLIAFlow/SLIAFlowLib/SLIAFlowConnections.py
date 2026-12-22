@@ -42,6 +42,7 @@ not handed over yet, so that the connector's own node never reaches a view.
 """
 
 import datetime
+import logging
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -120,6 +121,8 @@ class MessageObservation:
     bandNumber: int | None = None
     wavelengthNm: float | None = None
     simulated: bool = False
+    # A STRING's text, such as the distributor's status (SLIA-047), or None.
+    text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -242,6 +245,9 @@ class ChannelMonitor:
 
     def messageReceived(self, message: MessageObservation) -> None:
         self._last = message
+        if message.text is not None:
+            # Status, not data: it neither counts towards the rate nor clears a refusal.
+            return
         self._times.append(message.time)
         while self._times and self._times[0] < message.time - self.RATE_WINDOW_SEC:
             self._times.popleft()
@@ -320,6 +326,8 @@ class ChannelMonitor:
             text += _(" - band {band}").format(band=message.bandNumber)
             if message.wavelengthNm is not None:
                 text += f", {message.wavelengthNm:g} nm"
+        if message.text:
+            text += f": {message.text}"
         return text
 
     @staticmethod
@@ -404,6 +412,10 @@ class SLIAFlowConnections:
         # How the HS Cube reader allocates a cube. SLIAFlowLogic gives one that
         # allocates the vtkImageData the volume node then uses without a copy.
         self.allocateCube = allocateNumpyCube
+        # Whether a complete cube is the one already received. The distributor
+        # sends its newest cube again to a client that connects again (contract
+        # section 10), which Slicer ignores: SLIAFlowLogic gives the check.
+        self.isCubeAlreadyReceived = lambda cube: False
         self.readerFactory = HsCubeReader
         self._reader: HsCubeReader | None = None
         self._gilYieldTimer = None
@@ -741,14 +753,19 @@ class SLIAFlowConnections:
                 messageType=message.messageType, size=message.size,
                 components=1 if message.size else None, scalarType=message.scalarType,
                 bandNumber=message.bandNumber, wavelengthNm=message.wavelengthNm,
-                simulated=message.simulated)
+                simulated=message.simulated, text=message.text)
             if message.refusal is None:
                 monitor.messageReceived(observation)
             else:
                 monitor.messageRefused(observation, message.refusal)
         monitor.setCubeProgress(update.progress)
         if update.completed is not None:
-            self._completedCube = update.completed
+            if self.isCubeAlreadyReceived(update.completed):
+                # Kept as it is, with its preview and spectrum (SLIA-047 review).
+                logging.info("SLIAFlow: capture %s was sent again after a reconnection; the "
+                             "cube already received is kept", update.completed.captureId)
+            else:
+                self._completedCube = update.completed
 
     def _follow(self, channel: str, connector, now: float) -> None:
         """Take the connector's state, count what arrived, and forget a sender that left.

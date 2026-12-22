@@ -4,6 +4,7 @@ include = [
   "extensions/SLIAFlow/**/*.py",
   "scripts/development/**/*.py",
   "tools/simulators/**/*.py",
+  "tools/processing/**/*.py",
 ]
 extend-exclude = [
   "apps",

@@ -41,11 +41,29 @@ logger = logging.getLogger(__name__)
 
 IGTL_HEADER_VERSION_WITH_METADATA = 2
 
+
+def _encodeText(text: str) -> tuple:
+    """A text as US-ASCII where it can be, else UTF-8, with its IANA code: 3 or 106."""
+    try:
+        return text.encode("ascii"), pyigtl.MessageBase.IANA_CHARACTER_SET_ASCII
+    except UnicodeEncodeError:
+        return text.encode("utf-8"), pyigtl.MessageBase.IANA_CHARACTER_SET_UTF8
+
+
+# pyigtl 0.3.4's `MessageBase.encode_text` catches UnicodeDecodeError where
+# encoding raises UnicodeEncodeError, so any text that is not ASCII, a STRING's
+# or a metadata value, fails to pack (measured in the SLIA-047 review with
+# "Calibración de prueba"; the contract lets free text travel unchanged). pyigtl
+# calls it as `MessageBase.encode_text`, so it is replaced on the class, for
+# every message packed in this process.
+pyigtl.MessageBase.encode_text = staticmethod(_encodeText)
+
 # `OpenIGTLinkServer.cpp` serves LiveView from a server socket on this address;
 # SLIAFlow connects to it as a client.
 DEFAULT_LIVE_VIEW_PORT = 18944
 
 RECONNECT_DELAY_SEC = 1.0
+_SEND_CHUNK_BYTES = 1 << 20
 
 # How often the client watch looks at its port.
 CLIENT_WATCH_POLL_SEC = 0.1
@@ -153,7 +171,7 @@ class ImageSlabMessage(pyigtl.ImageMessage):
     """
 
     def __init__(self, band: numpy.ndarray, bandCount: int, bandIndex: int, deviceName: str,
-                 timestamp: float | None = None) -> None:
+                 timestamp: float | None = None, geometry: tuple | None = None) -> None:
         band = numpy.asarray(band)
         if band.ndim != 2:
             raise ValueError(f"A band is a (lines, samples) array, not {band.shape}.")
@@ -164,6 +182,11 @@ class ImageSlabMessage(pyigtl.ImageMessage):
                          device_name=deviceName)
         self.bandCount = int(bandCount)
         self.bandIndex = int(bandIndex)
+        if geometry is not None and len(geometry) != 13:
+            raise ValueError("Geometry is a coordinate system code and 12 matrix values.")
+        # The coordinate system code and the 12 matrix values t, s, n, c of a band
+        # being passed on (SLIA-047), or None for the app's own geometry.
+        self.geometry = None if geometry is None else tuple(geometry)
 
     def _pack_content(self) -> bytes:
         lines, samples = self.image.shape[1:3]
@@ -171,9 +194,13 @@ class ImageSlabMessage(pyigtl.ImageMessage):
                           if self.image.dtype == kind)
         endianness = 1 if self.image.dtype.byteorder == ">" else 2
         size = (samples, lines, self.bandCount)
-        centre = [(extent - 1) / 2.0 for extent in size]
-        return (struct.pack("> H B B B B 3H 12f 3H 3H", 1, 1, scalarType, endianness, 2, *size,
-                            1, 0, 0, 0, 1, 0, 0, 0, 1, *centre,
+        if self.geometry is None:
+            centre = [(extent - 1) / 2.0 for extent in size]
+            geometry = (2, 1, 0, 0, 0, 1, 0, 0, 0, 1, *centre)
+        else:
+            geometry = self.geometry
+        return (struct.pack("> H B B B B 3H 12f 3H 3H", 1, 1, scalarType, endianness,
+                            geometry[0], *size, *geometry[1:],
                             0, 0, self.bandIndex, samples, lines, 1)
                 + numpy.ascontiguousarray(self.image).tobytes())
 
@@ -181,25 +208,37 @@ class ImageSlabMessage(pyigtl.ImageMessage):
 def buildImageSlabMessage(
     band: numpy.ndarray, *, bandCount: int, bandIndex: int, deviceName: str,
     metadata: dict[str, str], headerVersion: int = IGTL_HEADER_VERSION_WITH_METADATA,
-    timestamp: float | None = None,
+    timestamp: float | None = None, geometry: tuple | None = None,
 ) -> ImageSlabMessage:
     """Build one band of a cube as an `ImageSlabMessage`.
 
     Header version 1 is what the app sends: it carries no metadata, so asking
     for metadata at version 1 is refused rather than dropped silently.
-    `timestamp` None is the time of the call; the app sends 0.
+    `timestamp` None is the time of the call; the app sends 0. `geometry`, a
+    coordinate system code and 12 matrix values as received, keeps a band's
+    geometry when it is passed on; None packs the app's.
     """
     if headerVersion < IGTL_HEADER_VERSION_WITH_METADATA and metadata:
         raise ValueError("Header version 1 carries no metadata; use header version 2.")
-    message = ImageSlabMessage(band, bandCount, bandIndex, deviceName, timestamp=timestamp)
+    message = ImageSlabMessage(band, bandCount, bandIndex, deviceName, timestamp=timestamp,
+                               geometry=geometry)
     message.header_version = headerVersion
     message.metadata = dict(metadata)
     return message
 
 
-def buildStringMessage(text: str, deviceName: str) -> pyigtl.StringMessage:
-    """Build the optional wire-level simulator notice message."""
-    return pyigtl.StringMessage(string=text, device_name=deviceName)
+def buildStringMessage(
+    text: str, deviceName: str, metadata: dict[str, str] | None = None
+) -> pyigtl.StringMessage:
+    """Build a STRING; with `metadata`, at header version 2 so that the metadata travels.
+
+    The processing links send status and requests this way (contract section 2).
+    """
+    message = pyigtl.StringMessage(string=text, device_name=deviceName)
+    if metadata:
+        message.header_version = IGTL_HEADER_VERSION_WITH_METADATA
+        message.metadata = dict(metadata)
+    return message
 
 
 def _readTcpTable() -> ctypes.Array | None:
@@ -593,7 +632,8 @@ class _DepartureAwareServer(pyigtl.OpenIGTLinkServer):
 
     allow_reuse_address = False
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, sendProgressTimeoutSec: float | None = None, **kwargs) -> None:
+        self.sendProgressTimeoutSec = sendProgressTimeoutSec
         # Messages written to a client in full. pyigtl takes a message off its
         # queue before writing it, so an empty queue does not mean the last
         # message went out: the write may have failed as the client left.
@@ -601,11 +641,36 @@ class _DepartureAwareServer(pyigtl.OpenIGTLinkServer):
         super().__init__(*args, **kwargs)
 
     def _send_queued_message_from_socket(self, ssocket: socket.socket) -> bool:
-        written = super()._send_queued_message_from_socket(ssocket)
+        if self.sendProgressTimeoutSec is None:
+            written = super()._send_queued_message_from_socket(ssocket)
+        else:
+            written = self._sendWithProgressTimeout(ssocket, self.sendProgressTimeoutSec)
         if written:
             with self.lock_outgoing_messages:
                 self.writtenMessageCount += 1
         return written
+
+    def _sendWithProgressTimeout(self, ssocket: socket.socket, timeoutSec: float) -> bool:
+        # pyigtl uses the read polling timeout for a single sendall of the
+        # entire frame. Each send below starts a new timeout after progress,
+        # and the read polling timeout is restored before the next read.
+        with self.lock_outgoing_messages:
+            if not self.outgoing_messages:
+                return False
+            remaining = memoryview(self.outgoing_messages.popleft().pack())
+        readTimeout = ssocket.gettimeout()
+        try:
+            ssocket.settimeout(timeoutSec)
+            while remaining:
+                if self.communication_thread_stop_requested:
+                    return False
+                sent = ssocket.send(remaining[:_SEND_CHUNK_BYTES])
+                if sent == 0:
+                    raise ConnectionAbortedError("The client stopped receiving.")
+                remaining = remaining[sent:]
+        finally:
+            ssocket.settimeout(readTimeout)
+        return True
 
     def _communication_error_occurred(self) -> None:
         # The client left. pyigtl would keep what was queued for it and write
@@ -650,9 +715,11 @@ class ImageStreamServer:
     that refusal.
     """
 
-    def __init__(self, port: int = DEFAULT_LIVE_VIEW_PORT, allowSharedPort: bool = False) -> None:
+    def __init__(self, port: int = DEFAULT_LIVE_VIEW_PORT, allowSharedPort: bool = False, *,
+                 sendProgressTimeoutSec: float | None = None) -> None:
         self.port = port
         self.allowSharedPort = allowSharedPort
+        self.sendProgressTimeoutSec = sendProgressTimeoutSec
         self._server: pyigtl.OpenIGTLinkServer | None = None
         self._clientWatch: ClientWatch | None = None
         # The other producers last warned about, so a send-failure restart that
@@ -672,7 +739,8 @@ class ImageStreamServer:
                 raise PortRefusedError(reservedPortMessage(self.port))
             serverClass = _SharedPortServer if self.allowSharedPort else _DepartureAwareServer
             try:
-                self._server = serverClass(port=self.port, local_server=True)
+                self._server = serverClass(port=self.port, local_server=True,
+                                           sendProgressTimeoutSec=self.sendProgressTimeoutSec)
             except OSError as error:
                 if not _meansPortIsHeld(error):
                     raise

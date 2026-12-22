@@ -142,8 +142,8 @@ Ruff is missing, is not the version pinned in
 `tools/simulators/requirements-dev.txt`, or reports a finding. It never passes silently because the tool
 could not be found.
 
-It lints three targets: `extensions/SLIAFlow/SLIAFlow`, `scripts/development`
-and `tools/simulators`. It then compares the files it linted with every Python
+It lints four targets: `extensions/SLIAFlow/SLIAFlow`, `scripts/development`,
+`tools/simulators` and `tools/processing`. It then compares the files it linted with every Python
 file Git tracks or would track, and fails naming any that no target covered. A
 new folder with Python code has to be added to `include` in `pyproject.toml`
 and to the targets in the script.
@@ -155,9 +155,10 @@ and to the targets in the script.
 ```
 
 Runs the checks that need no Slicer, in order: the static analysis above, then
-the simulator tests (`tools/simulators/tests/run_tests.py`). It stops at the
+the simulator tests (`tools/simulators/tests/run_tests.py`), then the
+processing tests (`tools/processing/tests/run_tests.py`). It stops at the
 first failure, prints each step's result and duration, and exits 0 only when
-every step passed. It takes about a minute and needs the root `.venv` with
+every step passed. It takes about a minute and a half and needs the root `.venv` with
 `tools/simulators/requirements.txt` and `requirements-dev.txt` installed.
 
 It runs in two places without anyone asking for it:

@@ -14,7 +14,7 @@ product.
 
 | File | What it is |
 | --- | --- |
-| `stratum_sim/igtl_transport.py` | Building IMAGE messages with pyigtl at header version 2, so their metadata reaches the wire, and plain STRING messages; refusing a port another process already listens on, and naming that process from the Windows TCP table; watching the clients attached to a server |
+| `stratum_sim/igtl_transport.py` | Building IMAGE messages with pyigtl at header version 2, so their metadata reaches the wire, and plain STRING messages; packing text that is not ASCII as UTF-8, which pyigtl 0.3.4 fails to do; refusing a port another process already listens on, and naming that process from the Windows TCP table; watching the clients attached to a server |
 | `stratum_sim/contract.py` | What the transport, the stand-in and their tests share: the provenance keys, the app's device names and base port, the stand-in's band keys, and the reserved ports |
 | `stratum_sim/iuma_app_standin.py` | The stand-in for IUMA's acquisition app (`SLIA-035`) |
 | `stratum_sim/igtl_recorder.py` | A recorder that logs every message an OpenIGTLink server sends, to measure IUMA's app (`SLIA-030`) |
@@ -77,17 +77,26 @@ cd tools\simulators
   form, never to stand for a capture.
 - `--drop-bands 5,17,80-84` leaves those band numbers (from 1) out of every
   cube, to see SLIAFlow name the missing bands.
+- `--cube-count N` sends N cubes in all, then none: a cube begun for a client
+  that leaves during it is not sent again. The distributor's benchmark uses it
+  so that every upstream cut shows (`SLIA-047`).
 - `--base-port P` moves all three ports; `--duration S` stops after S seconds.
 - Every line it prints, on either stream, starts with `[stand-in]`, and its
   banner says it is not IUMA's app.
 - Every message carries `SLIAFlow.DataOrigin = simulated` and a
   `SLIAFlow.SimulationDetail` naming it a stand-in; `HsCube` messages also carry
-  `SLIAFlow.BandNumber` and `SLIAFlow.WavelengthNm`. Without `--app-header` they
+  `SLIAFlow.BandNumber`, `SLIAFlow.WavelengthNm` and `SLIAFlow.SenderCaptureId`,
+  a new `uuid4().hex` for each cube sent and named in the line that reports the
+  cube (`SLIA-047`), so a reader can tell two captures apart even when their
+  bands interleave. Without `--app-header` they
   use header version 2, which the app does not, so that the mark reaches the
   wire. pyigtl always packs an image as its own whole sub-volume and refuses to
   unpack any other, so the band is packed by `igtl_transport.ImageSlabMessage`;
   its tests read it back with the recorder's parser, and SLIAFlow's tests check
   that OpenIGTLinkIF assembles it into the cube.
+- HS Cube allows up to five seconds without socket write progress before
+  closing the connection. Each successful partial write starts a new timeout
+  for the remaining bytes. The read polling interval stays at 10 ms.
 - A band counts as sent only once it was written to the connection in full
   (`ImageStreamServer.writtenMessageCount`), and the next band is queued only
   then. An empty send queue proves nothing: pyigtl takes a message off its queue

@@ -53,6 +53,21 @@ never added to `extensions/SLIAFlow/SLIAFlow/Resources/requirements.txt`, which
 is the Slicer-runtime file. Its tests run under the standard-library `unittest`
 runner, not the Slicer test runner. See `tools/simulators/README.md`.
 
+## Processing Processes
+
+```text
+tools/processing/
+```
+
+`tools/processing/` holds the processes that `ADR-0008` places outside Slicer.
+Its first is the HS cube distributor (`SLIA-047`): the one client of the app's
+HS cube port, which assembles each cube under the processing contract
+(`docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md`), gives it a capture ID and
+serves it to Slicer, UC1 and UC2. Like `tools/simulators/` it imports no
+`slicer`, runs under the root `.venv` and has `unittest` tests. It reuses the
+simulators' transport and SLIAFlow's own cube assembler, so both sides apply
+one rule. See `tools/processing/README.md`.
+
 ## Local Slicer Source And Build Outputs
 
 The local Slicer source tree under `source/` is used as a reference for Slicer APIs, MRML, Qt, VTK, ITK, CMake, and extension examples.

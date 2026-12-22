@@ -275,6 +275,25 @@ returns if it is called just after the connector connected, before its
 receiver thread first ran: that thread then exits without removing its
 socket, which `Stop()` waits for.
 
+## The distributor between the app and its consumers
+
+Under `ADR-0008` SLIAFlow no longer has to be the HS cube port's one client.
+The distributor in `tools/processing` (`SLIA-047`) connects to 18946, assembles
+each cube under the processing contract, and serves it with a capture ID on
+18951 (Slicer), 18952 (UC1) and 18953 (UC2). With its HS Cube port set to
+18951 in the connection settings, SLIAFlow's HS Cube row reads the
+distributor instead of the app, and shows the distributor's
+`DistributorStatus` messages. The capture ID SLIAFlow stores is the
+distributor's. `scripts/development/run-separated-session.ps1` starts the
+stand-in or points at the real app, together with the distributor; see
+`tools/processing/README.md`.
+
+SLIAFlow and the distributor assemble a cube by the same rule, the contract's
+section 5: bands 1 to N in order on one connection, with the same cube-level
+metadata. A band that is not the next drops the cube. Before `SLIA-047`
+SLIAFlow placed each band at its offset whatever the order, so two captures
+whose bands interleaved could be handed over as one cube.
+
 ## Regression gate
 
 This dependency adds no SLIAFlow behaviour, so it gets no new test. It is
