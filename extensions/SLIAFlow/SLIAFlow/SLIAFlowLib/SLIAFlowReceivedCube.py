@@ -14,13 +14,18 @@ on the main thread. So SLIAFlow reads this port itself:
   message whole, checks its CRC, and hands it to a `CubeAssembler`. It never
   touches MRML; the main thread polls it.
 - `CubeAssembler` puts each band at its offset in a buffer allocated at the
-  cube's first band, and hands over a cube only once it holds every band.
-  The buffer is allocated by a function the caller gives, so that in Slicer it
-  is the `vtkImageData` the volume node will use, and a cube is never copied.
+  cube's first band, and hands over a cube only once it holds bands 1 to N,
+  received in that order on one connection (the processing contract's
+  section 5, SLIA-047). The buffer is allocated by a function the caller
+  gives, so that in Slicer it is the `vtkImageData` the volume node will use,
+  and a cube is never copied.
 
-Nothing here imports `slicer`, so parsing and assembly are tested on their own.
+The same reader is the distributor's (tools/processing, SLIA-047), which loads
+this file without Slicer. Nothing here imports `slicer`, so parsing and
+assembly are tested on their own.
 """
 
+import re
 import socket
 import struct
 import threading
@@ -55,6 +60,14 @@ _BYTE_ORDERS = {1: ">", 2: "<"}
 # The header versions OpenIGTLink defines, and the one IMAGE header version.
 _HEADER_VERSIONS = (1, 2)
 _IMAGE_HEADER_VERSION = 1
+# OpenIGTLink's IMAGE coordinate systems; the app sends LPS (measured, 4.1).
+_COORDINATE_SYSTEMS = {1: "RAS", 2: "LPS"}
+# A direction and spacing matrix whose determinant is this small against the
+# product of its column lengths has columns that do not span a volume.
+_SINGULAR_RATIO = 1e-6
+# The device name of every band, from the app and from the distributor
+# (acquisition_app_and_hardware.md 4.1, contract section 3).
+HS_CUBE_DEVICE_NAME = "HsCube"
 
 # The stand-in's metadata (tools/simulators contract.py), sent at header
 # version 2 only. The app sends none.
@@ -63,6 +76,20 @@ WAVELENGTH_KEY = "SLIAFlow.WavelengthNm"
 DATA_ORIGIN_KEY = "SLIAFlow.DataOrigin"
 SIMULATION_DETAIL_KEY = "SLIAFlow.SimulationDetail"
 SIMULATED_ORIGIN = "simulated"
+# The processing contract's keys (docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md
+# section 2). The distributor sends them; the app and the stand-in do not,
+# except the stand-in's own capture ID.
+CONTRACT_VERSION_KEY = "SLIAFlow.ContractVersion"
+CAPTURE_ID_KEY = "SLIAFlow.CaptureId"
+SENDER_CAPTURE_ID_KEY = "SLIAFlow.SenderCaptureId"
+WORK_ID_KEY = "SLIAFlow.WorkId"
+# The major version of the contract this reader follows.
+CONTRACT_MAJOR_VERSION = 1
+# A capture, request, work or run ID: `uuid4().hex`.
+_CONTRACT_ID = re.compile(r"[0-9a-f]{32}")
+# Metadata that must be the same on every band of one capture (contract 5 and 14).
+CUBE_METADATA_KEYS = (DATA_ORIGIN_KEY, SIMULATION_DETAIL_KEY, SENDER_CAPTURE_ID_KEY,
+                      CAPTURE_ID_KEY, WORK_ID_KEY, CONTRACT_VERSION_KEY)
 
 # Silence this long ends a cube: longer than the app's pause of up to 5 s at
 # the VIS/NIR crossover (acquisition_app_and_hardware.md 2.2).
@@ -220,6 +247,9 @@ class BandMessage:
     # The sub-volume's offset along the band axis: band `offset + 1`.
     offset: int
     pixels: np.ndarray = field(repr=False)
+    # The IMAGE's coordinate system code and its 12 matrix values (t, s, n, c),
+    # as sent, or None for a band built without them.
+    geometry: tuple | None = None
 
     @property
     def bandNumber(self) -> int:
@@ -228,6 +258,11 @@ class BandMessage:
     @property
     def simulated(self) -> bool:
         return self.metadata.get(DATA_ORIGIN_KEY) == SIMULATED_ORIGIN
+
+    @property
+    def wavelengthText(self) -> str | None:
+        """The wavelength as the sender wrote it, or None for a band that declared none."""
+        return self.metadata.get(WAVELENGTH_KEY)
 
     @property
     def wavelengthNm(self) -> float | None:
@@ -263,15 +298,106 @@ def _splitVersion2(body: memoryview):
     return body[extendedSize:len(body) - trailer], metadata
 
 
-def parseBandMessage(header: MessageHeader, body) -> BandMessage:
-    """Read one band, or raise RefusedMessage saying what the message was instead."""
+def _checkedBody(header: MessageHeader, body) -> memoryview:
     body = memoryview(body).cast("B")
     if crc64(body) != header.crc:
         raise RefusedMessage(_("a {type} message whose CRC does not match its content").format(
             type=header.messageType or "?"))
+    return body
+
+
+@dataclass(frozen=True)
+class StringMessage:
+    """A STRING as it arrived: the distributor's status, or a request to it (SLIA-047)."""
+
+    deviceName: str
+    headerVersion: int
+    metadata: dict
+    text: str
+
+
+def parseStringMessage(header: MessageHeader, body) -> StringMessage:
+    """Read one STRING, or raise RefusedMessage saying what was wrong with it."""
+    body = _checkedBody(header, body)
+    if header.messageType != "STRING":
+        raise RefusedMessage(_("a {type} message, not a STRING").format(
+            type=header.messageType or "?"))
+    if header.headerVersion not in _HEADER_VERSIONS:
+        raise RefusedMessage(_("a STRING with header version {version}, not 1 or 2").format(
+            version=header.headerVersion))
+    try:
+        content, metadata = _splitVersion2(body) if header.headerVersion >= 2 else (body, {})
+        encoding, length = struct.unpack_from("> H H", content)
+    except (struct.error, ValueError) as error:
+        raise RefusedMessage(_("a STRING that could not be read ({error})").format(
+            error=error)) from error
+    if len(content) != 4 + length:
+        raise RefusedMessage(_("a STRING of {actual} bytes declaring {declared}").format(
+            actual=len(content) - 4, declared=length))
+    return StringMessage(header.deviceName, header.headerVersion, metadata,
+                         _decodeText(bytes(content[4:]), encoding))
+
+
+def contractVersionRefusal(metadata: dict) -> str | None:
+    """Why a message on a processing link does not follow this contract, or None."""
+    version = metadata.get(CONTRACT_VERSION_KEY)
+    if version is None:
+        return _("no contract version")
+    major = version.strip().split(".")[0]
+    if major != str(CONTRACT_MAJOR_VERSION):
+        return _("contract version {version}; this reader follows version {major}").format(
+            version=version, major=CONTRACT_MAJOR_VERSION)
+    return None
+
+
+def isContractId(value) -> bool:
+    """Whether `value` is a capture, request, work or run ID: 32 lowercase hexadecimal."""
+    return isinstance(value, str) and _CONTRACT_ID.fullmatch(value) is not None
+
+
+def _geometryRefusal(coordinateSystem: int, matrix) -> str | None:
+    """Why an IMAGE's coordinate system and 12 matrix values (t, s, n, c) are unusable, or None."""
+    if coordinateSystem not in _COORDINATE_SYSTEMS:
+        return _("an IMAGE with coordinate system code {code}, not 1 (RAS) or 2 (LPS)").format(
+            code=coordinateSystem)
+    values = np.array(matrix, dtype=np.float64)
+    if not np.all(np.isfinite(values)):
+        return _("an IMAGE whose matrix has values that are not finite numbers")
+    axes = values[:9].reshape(3, 3)
+    lengths = np.linalg.norm(axes, axis=1)
+    if (not np.all(lengths > 0)
+            or abs(np.linalg.det(axes)) <= _SINGULAR_RATIO * float(np.prod(lengths))):
+        return _("an IMAGE whose direction and spacing matrix does not span a volume")
+    return None
+
+
+def _wavelengthRefusal(text: str) -> str | None:
+    """Why a declared wavelength is not a finite decimal number of nm, or None (contract 2)."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = None
+    if value is None or not np.isfinite(value):
+        return _("an IMAGE whose wavelength {value!r} is not a finite decimal number").format(
+            value=text)
+    return None
+
+
+def parseBandMessage(header: MessageHeader, body,
+                     deviceName: str = HS_CUBE_DEVICE_NAME) -> BandMessage:
+    """Read one band, or raise RefusedMessage saying what the message was instead.
+
+    A band is an IMAGE named `deviceName`, with a usable geometry, and with a
+    wavelength, when it declares one, that is a number (contract sections 2,
+    3 and 5): any other is refused, and so ends the cube being received.
+    """
+    body = _checkedBody(header, body)
     if header.messageType != "IMAGE":
         raise RefusedMessage(_("a {type} message, not an IMAGE").format(
             type=header.messageType or "?"))
+    if header.deviceName != deviceName:
+        raise RefusedMessage(_("an IMAGE from device {name!r}, not {expected}").format(
+            name=header.deviceName, expected=deviceName))
     if header.headerVersion not in _HEADER_VERSIONS:
         raise RefusedMessage(_("an IMAGE with header version {version}, not 1 or 2").format(
             version=header.headerVersion))
@@ -307,6 +433,9 @@ def parseBandMessage(header: MessageHeader, body) -> BandMessage:
             "{samples} x {lines} x {bands} cube"
         ).format(size=" x ".join(map(str, subvolume)), offset=offset, samples=samples,
                  lines=lines, bands=bands))
+    refusal = _geometryRefusal(fields[4], fields[8:20])
+    if refusal is not None:
+        raise RefusedMessage(refusal)
     dtype = _SCALAR_TYPES[scalarCode].newbyteorder(_BYTE_ORDERS[endianness])
     pixelBytes = content[_IMAGE_HEADER.size:]
     expected = samples * lines * dtype.itemsize
@@ -315,12 +444,30 @@ def parseBandMessage(header: MessageHeader, body) -> BandMessage:
                              .format(actual=len(pixelBytes), expected=expected))
     band = BandMessage(header.deviceName, header.headerVersion, metadata, dtype, samples, lines,
                        bands, offset[2],
-                       np.frombuffer(pixelBytes, dtype=dtype).reshape(lines, samples))
+                       np.frombuffer(pixelBytes, dtype=dtype).reshape(lines, samples),
+                       (fields[4],) + tuple(fields[8:20]))
     named = metadata.get(BAND_NUMBER_KEY)
     if named is not None and named.strip() != str(band.bandNumber):
         raise RefusedMessage(_(
             "an IMAGE that says it is band {named} but is band {band} by its offset"
         ).format(named=named, band=band.bandNumber))
+    # A malformed wavelength is refused, not read as none: a band without one
+    # may take the workers' 109-band fallback (contract section 3).
+    if band.wavelengthText is not None:
+        refusal = _wavelengthRefusal(band.wavelengthText)
+        if refusal is not None:
+            raise RefusedMessage(refusal)
+    if CAPTURE_ID_KEY in metadata:
+        # A capture ID is the distributor's (contract section 4): such a band
+        # follows the contract, whose version it must say.
+        refusal = contractVersionRefusal(metadata)
+        if refusal is not None:
+            raise RefusedMessage(_("an IMAGE with a capture ID but {problem}").format(
+                problem=refusal))
+        if not isContractId(metadata[CAPTURE_ID_KEY]):
+            raise RefusedMessage(_(
+                "an IMAGE with capture ID {captureId}, not 32 lowercase hexadecimal characters"
+            ).format(captureId=metadata[CAPTURE_ID_KEY]))
     return band
 
 
@@ -358,6 +505,19 @@ class AssembledCube:
     host: str = ""
     port: int = 0
     receivedAt: datetime | None = None
+    # The distributor's capture ID, from the bands, or None from the app itself.
+    captureId: str | None = None
+    # The sender's own capture ID, when it declared one (contract section 5).
+    senderCaptureId: str | None = None
+    # The origin as the sender declared it, or None when it declared none.
+    dataOrigin: str | None = None
+    # The work ID on a worker link (contract section 3), or None.
+    workId: str | None = None
+    # Each band's wavelength in nm as the sender wrote it, passed on unchanged
+    # (SLIA-047 review), or None for a band that declared none.
+    wavelengths: tuple = ()
+    # The IMAGE geometry the bands declared (BandMessage.geometry), or None.
+    geometry: tuple | None = None
 
     @property
     def bands(self) -> int:
@@ -390,45 +550,88 @@ class CubeProgress:
     previousIncompleteDetail: str | None = None
 
 
+@dataclass(frozen=True)
+class DroppedCube:
+    """A cube that was not handed over, and why (contract sections 5 and 8)."""
+
+    bandsDeclared: int
+    # Band numbers from 1, in the order they arrived.
+    received: tuple
+    missing: tuple
+    detail: str
+
+
+class CubeRefused(Exception):
+    """Raised by an allocation function for a cube it will not hold; the text says why."""
+
+
+class _PendingCube:
+    """The bands of one capture so far. `values` is None once it cannot be complete."""
+
+    def __init__(self, form, metadata, deviceName: str, lateBands: set) -> None:
+        self.form = form
+        self.metadata = metadata
+        self.deviceName = deviceName
+        self.lateBands = lateBands
+        self.received: list = []
+        self.lastBandTime = 0.0
+        self.owner = None
+        self.values = None
+        self.refusal: str | None = None
+        self.wavelengths = [None] * form[2]
+
+    @property
+    def lastBand(self) -> int:
+        return self.received[-1]
+
+
 class CubeAssembler:
-    """Bands into cubes, by sub-volume offset. Not thread-safe: the reader locks it."""
+    """Bands into cubes, by the processing contract's section 5. Not thread-safe: the reader locks it.
+
+    A cube is bands 1 to N, each the next one, on one connection, with one
+    size, pixel type, geometry and cube-level metadata, and no silence of
+    `idleSec` between two bands. A band that is not the next one ends the
+    capture being received: a band 1 starts the next, any other band is
+    counted but never put into a cube, so two captures are never mixed. A cube
+    that ends incomplete is reported, with its missing bands, once and in
+    `takeDropped`.
+    """
 
     MISSING_BANDS_DETAIL = _("Missing bands: {bands}.")
     LATE_BANDS = _("{bands} (connected after the capture started)")
     CHANGED_CUBE_DETAIL = _("The sender changed to a {cube} cube before this one was complete.")
+    CHANGED_METADATA_DETAIL = _("The bands' {key} changed before this cube was complete.")
+    REFUSED_BAND_DETAIL = _("A message among its bands was refused: {reason}.")
+    DISPLACED_DETAIL = _("It was complete, but a newer cube was complete before it was taken.")
+    ALLOCATION_FAILED_DETAIL = _("Its memory could not be allocated ({error}).")
 
     def __init__(self, allocate=allocateNumpyCube, idleSec: float = CUBE_IDLE_SEC) -> None:
         self._allocate = allocate
         self.idleSec = idleSec
-        self._reset()
-        self._firstOffsetSinceConnect = None
+        self._pending: _PendingCube | None = None
+        self._dropped: list = []
+        self._firstBandSinceConnect = False
         self._connected = False
         self._progress = CubeProgress()
 
-    def _reset(self) -> None:
-        self._owner = None
-        self._values = None
-        self._form = None
-        self._held: set = set()
-        self._lastBandTime: float | None = None
-        self._simulated = False
-        self._detail = None
-        self._deviceName = ""
-        self._lateBands: set = set()
-
     @property
     def assembling(self) -> bool:
-        return self._values is not None
+        return self._pending is not None
 
     def progress(self) -> CubeProgress:
         return self._progress
 
+    def takeDropped(self) -> list:
+        """The cubes dropped since the last call, oldest first."""
+        dropped, self._dropped = self._dropped, []
+        return dropped
+
     def connectionOpened(self) -> None:
         """A new connection may be another sender: nothing carries over."""
-        self._reset()
+        self._pending = None
         self._progress = CubeProgress()
         self._connected = True
-        self._firstOffsetSinceConnect = None
+        self._firstBandSinceConnect = True
 
     def connectionLost(self) -> None:
         if self.assembling:
@@ -437,14 +640,26 @@ class CubeAssembler:
 
     def tick(self, now: float) -> None:
         """End a cube that has had no band for `idleSec`."""
-        if self.assembling and now - self._lastBandTime >= self.idleSec:
+        if self.assembling and now - self._pending.lastBandTime >= self.idleSec:
             self._throwAway()
 
-    def _missingDetail(self) -> str:
-        bands = self._form[2]
-        missing = {band for band in range(1, bands + 1) if band - 1 not in self._held}
-        late = sorted(missing & self._lateBands)
-        others = sorted(missing - self._lateBands)
+    def refuseBand(self, reason: str) -> None:
+        """A message in the band stream was refused: the capture being received ends (section 5).
+
+        The refused message may have been one of its bands, so it cannot be
+        complete. Bands after it are dropped until a valid band 1.
+        """
+        if self.assembling:
+            self._throwAway(self.REFUSED_BAND_DETAIL.format(reason=reason))
+
+    def reportDisplaced(self, cube: AssembledCube) -> None:
+        """A complete cube nobody took before a newer one completed: reported, never handed over."""
+        bands = tuple(range(1, cube.bands + 1))
+        self._dropped.append(DroppedCube(cube.bands, bands, (), self.DISPLACED_DETAIL))
+
+    def _missingDetail(self, missing) -> str:
+        late = sorted(set(missing) & self._pending.lateBands)
+        others = sorted(set(missing) - self._pending.lateBands)
         parts = []
         if late:
             parts.append(self.LATE_BANDS.format(bands=formatBandRanges(late)))
@@ -453,60 +668,93 @@ class CubeAssembler:
         return self.MISSING_BANDS_DETAIL.format(bands=", ".join(parts))
 
     def _throwAway(self, extra: str | None = None) -> str:
-        detail = self._missingDetail()
-        if extra:
-            detail = f"{detail} {extra}"
-        self._progress = CubeProgress(len(self._held), self._form[2], False, detail)
-        self._reset()
+        pending = self._pending
+        bands = pending.form[2]
+        held = set(pending.received)
+        missing = tuple(number for number in range(1, bands + 1) if number not in held)
+        parts = [self._missingDetail(missing)] if missing else []
+        parts += [text for text in (pending.refusal, extra) if text]
+        detail = " ".join(parts)
+        self._dropped.append(DroppedCube(bands, tuple(pending.received), missing, detail))
+        self._progress = CubeProgress(len(held), bands, False, detail)
+        self._pending = None
         return detail
 
-    def _startsNextCube(self, band: BandMessage) -> bool:
-        """A band this connection missed, coming after the cube's last band and
-        before any other missed band, is the next cube starting: filling the
-        gap with it would put two captures into one cube. A cube sent in order
-        always ends this way; one sent out of order that cannot be told from
-        it is thrown away, never mixed."""
-        return (band.bandNumber in self._lateBands
-                and band.bands - 1 in self._held
-                and not any(number - 1 in self._held for number in self._lateBands))
+    def _start(self, band: BandMessage, form, metadata) -> None:
+        lateBands = set()
+        if self._connected and self._firstBandSinceConnect:
+            # Bands before the first one this connection saw went out before
+            # it was there to read them.
+            lateBands = set(range(1, band.bandNumber))
+        self._firstBandSinceConnect = False
+        pending = _PendingCube(form, metadata, band.deviceName, lateBands)
+        if band.bandNumber == 1:
+            try:
+                pending.owner, pending.values = self._allocate(band.bands, band.lines,
+                                                               band.samples, form[3])
+            except CubeRefused as refusal:
+                pending.refusal = str(refusal)
+            except Exception as error:
+                # MemoryError, or a vtkImageData whose scalars were not
+                # allocated: the cube is refused like one that would not fit,
+                # reported, and the next band 1 tries again (SLIA-047
+                # review). The reader thread must not end on it.
+                pending.refusal = self.ALLOCATION_FAILED_DETAIL.format(
+                    error=f"{type(error).__name__} {error}".strip())
+        self._pending = pending
 
     def accept(self, band: BandMessage, now: float) -> AssembledCube | None:
-        """Put a band into its cube; return the cube once it holds every band."""
-        form = (band.samples, band.lines, band.bands, band.dtype.newbyteorder("="))
+        """Take one band; return the cube once its band N completes bands 1 to N in order."""
+        form = (band.samples, band.lines, band.bands, band.dtype.newbyteorder("="), band.geometry)
+        metadata = tuple(band.metadata.get(key) for key in CUBE_METADATA_KEYS)
         previousDetail = None
-        if self.assembling and (now - self._lastBandTime >= self.idleSec):
+        pending = self._pending
+        if pending is not None and now - pending.lastBandTime >= self.idleSec:
             previousDetail = self._throwAway()
-        if self.assembling and form != self._form:
+        elif pending is not None and form != pending.form:
             previousDetail = self._throwAway(self.CHANGED_CUBE_DETAIL.format(
                 cube=f"{band.samples} x {band.lines} x {band.bands} {form[3].name}"))
-        elif self.assembling and (band.offset in self._held or self._startsNextCube(band)):
+        elif pending is not None and metadata != pending.metadata:
+            changed = next(key for key, before, after in zip(
+                CUBE_METADATA_KEYS, pending.metadata, metadata, strict=True) if before != after)
+            previousDetail = self._throwAway(self.CHANGED_METADATA_DETAIL.format(key=changed))
+        elif pending is not None and band.bandNumber <= pending.lastBand:
+            # A band again, or one before the last: another capture began.
             previousDetail = self._throwAway()
-        if not self.assembling:
-            if previousDetail is None and self._progress.incompleteDetail and not self._progress.complete:
+        if self._pending is None:
+            if (previousDetail is None and self._progress.incompleteDetail
+                    and not self._progress.complete):
                 previousDetail = self._progress.incompleteDetail
-            self._owner, self._values = self._allocate(band.bands, band.lines, band.samples, form[3])
-            self._form = form
-            self._simulated = band.simulated
-            self._detail = band.metadata.get(SIMULATION_DETAIL_KEY)
-            self._deviceName = band.deviceName
-            if self._connected and self._firstOffsetSinceConnect is None:
-                self._firstOffsetSinceConnect = band.offset
-                # Bands before the first one this connection saw went out
-                # before it was there to read them.
-                self._lateBands = set(range(1, band.offset + 1))
-        self._values[band.offset] = band.pixels
-        self._held.add(band.offset)
-        self._lastBandTime = now
-        if len(self._held) < band.bands:
-            # The note stays until this cube ends, not only for its first band.
-            self._progress = CubeProgress(
-                len(self._held), band.bands,
-                previousIncompleteDetail=previousDetail or self._progress.previousIncompleteDetail)
-            return None
-        cube = AssembledCube(self._owner, self._values, self._deviceName, self._simulated,
-                             self._detail)
-        self._progress = CubeProgress(band.bands, band.bands, True)
-        self._reset()
+            self._start(band, form, metadata)
+        elif band.bandNumber != self._pending.lastBand + 1:
+            # A band was lost: this capture cannot be complete. Its buffer goes now.
+            self._pending.owner = self._pending.values = None
+        pending = self._pending
+        if pending.values is not None:
+            pending.values[band.offset] = band.pixels
+        pending.received.append(band.bandNumber)
+        pending.wavelengths[band.offset] = band.wavelengthText
+        pending.lastBandTime = now
+        if band.bandNumber == band.bands:
+            if pending.values is None:
+                self._throwAway()
+                return None
+            return self._complete(pending)
+        # The note stays until this cube ends, not only for its first band.
+        self._progress = CubeProgress(
+            len(pending.received), band.bands,
+            previousIncompleteDetail=previousDetail or self._progress.previousIncompleteDetail)
+        return None
+
+    def _complete(self, pending: _PendingCube) -> AssembledCube:
+        origin, detail, senderCaptureId, captureId, workId, _version = pending.metadata
+        cube = AssembledCube(pending.owner, pending.values, pending.deviceName,
+                             origin == SIMULATED_ORIGIN, detail, captureId=captureId,
+                             senderCaptureId=senderCaptureId, dataOrigin=origin, workId=workId,
+                             wavelengths=tuple(pending.wavelengths), geometry=pending.form[4])
+        bands = pending.form[2]
+        self._progress = CubeProgress(bands, bands, True)
+        self._pending = None
         return cube
 
 
@@ -528,8 +776,11 @@ class ReceivedMessage:
     bandNumber: int | None = None
     wavelengthNm: float | None = None
     simulated: bool = False
-    # What was refused, or None for a band that was accepted.
+    # What was refused, or None for a message that was accepted.
     refusal: str | None = None
+    # A STRING's text and metadata (the distributor's status, SLIA-047), or None.
+    text: str | None = None
+    metadata: dict | None = None
 
 
 @dataclass
@@ -542,6 +793,8 @@ class ReaderUpdate:
     progress: CubeProgress
     # The last cube completed since the last poll, or None.
     completed: AssembledCube | None
+    # The cubes dropped since the last poll (DroppedCube), oldest first.
+    dropped: list = field(default_factory=list)
 
 
 class _ConnectionClosed(Exception):
@@ -550,6 +803,9 @@ class _ConnectionClosed(Exception):
 
 class HsCubeReader:
     """The HS Cube port's one client: reads, checks and assembles on its own thread."""
+
+    STALLED_MESSAGE = _("a message whose {part} stopped after {received} of {size} bytes for "
+                        "{seconds} s; the connection is closed")
 
     def __init__(self, host: str, port: int, *, allocate=allocateNumpyCube,
                  idleSec: float = CUBE_IDLE_SEC, clock=time.monotonic) -> None:
@@ -602,7 +858,8 @@ class HsCubeReader:
         with self._lock:
             self._assembler.tick(self._clock())
             update = ReaderUpdate(self._state, self._stateSince, self._messages,
-                                  self._assembler.progress(), self._completed)
+                                  self._assembler.progress(), self._completed,
+                                  self._assembler.takeDropped())
             self._messages = []
             self._completed = None
         return update
@@ -642,20 +899,40 @@ class HsCubeReader:
             if not self._stopRequested.is_set():
                 self._stopRequested.wait(RETRY_SEC)
 
-    def _receiveInto(self, sock, view: memoryview) -> None:
+    def _receiveInto(self, sock, view: memoryview, header: MessageHeader | None = None) -> None:
+        """Fill `view`: a header when `header` is None, else that message's body.
+
+        A connection may be silent between messages for as long as it likes,
+        between two captures. Once a message has begun, a silence of the
+        cube's idle time closes the connection (SLIA-047 review): the rest of
+        the message may never come, and the reader then connects again.
+        """
         received = 0
+        lastProgress = self._clock()
         while received < len(view):
             if self._stopRequested.is_set():
                 raise _ConnectionClosed()
             try:
                 count = sock.recv_into(view[received:])
             except socket.timeout:
+                now = self._clock()
                 with self._lock:
-                    self._assembler.tick(self._clock())
+                    self._assembler.tick(now)
+                if ((header is not None or received)
+                        and now - lastProgress >= self._assembler.idleSec):
+                    self._refuseMessage(
+                        "" if header is None else header.deviceName,
+                        "?" if header is None else header.messageType,
+                        self.STALLED_MESSAGE.format(
+                            part=_("header") if header is None else _("body"),
+                            received=received, size=len(view),
+                            seconds=f"{self._assembler.idleSec:g}"))
+                    raise _ConnectionClosed() from None
                 continue
             if count == 0:
                 raise _ConnectionClosed()
             received += count
+            lastProgress = self._clock()
 
     def _readMessages(self, sock) -> None:
         headerBytes = bytearray(HEADER_SIZE)
@@ -669,13 +946,30 @@ class HsCubeReader:
                                            type=header.messageType or "?", size=header.bodySize))
                 raise _ConnectionClosed()
             if len(body) != header.bodySize:
-                body = bytearray(header.bodySize)
-            self._receiveInto(sock, memoryview(body))
+                body = bytearray()
+                try:
+                    body = bytearray(header.bodySize)
+                except MemoryError:
+                    # The message cannot be read, so the stream cannot be
+                    # followed past it: the connection is closed (contract 5).
+                    self._refuse(header, _("a {type} message of {size} bytes, for which there "
+                                           "was no memory; the connection is closed").format(
+                                               type=header.messageType or "?",
+                                               size=header.bodySize))
+                    raise _ConnectionClosed() from None
+            self._receiveInto(sock, memoryview(body), header)
             now = self._clock()
+            if header.messageType == "STRING":
+                self._acceptString(header, body, now)
+                continue
             try:
                 band = parseBandMessage(header, body)
             except RefusedMessage as refusal:
                 self._refuse(header, str(refusal))
+                # Contract section 5: anything but a STRING here may have been
+                # a band, so the cube being received cannot be trusted.
+                with self._lock:
+                    self._assembler.refuseBand(str(refusal))
                 continue
             with self._lock:
                 completed = self._assembler.accept(band, now)
@@ -685,10 +979,28 @@ class HsCubeReader:
                 if completed is not None:
                     completed.host, completed.port = self.host, self.port
                     completed.receivedAt = datetime.now()
-                    # An unclaimed earlier cube is dropped, and freed with it.
+                    # An unclaimed earlier cube is dropped, and freed with it,
+                    # and reported (SLIA-047 review): the distributor reads
+                    # the reports, Slicer only the newest cube.
+                    if self._completed is not None:
+                        self._assembler.reportDisplaced(self._completed)
                     self._completed = completed
 
-    def _refuse(self, header: MessageHeader, reason: str) -> None:
+    def _acceptString(self, header: MessageHeader, body, now: float) -> None:
+        """A STRING is status for a person to read: kept with its text, never put in a cube."""
+        try:
+            message = parseStringMessage(header, body)
+        except RefusedMessage as refusal:
+            self._refuse(header, str(refusal))
+            return
         with self._lock:
-            self._messages.append(ReceivedMessage(self._clock(), header.deviceName,
-                                                  header.messageType, refusal=reason))
+            self._messages.append(ReceivedMessage(now, message.deviceName, "STRING",
+                                                  text=message.text, metadata=message.metadata))
+
+    def _refuse(self, header: MessageHeader, reason: str) -> None:
+        self._refuseMessage(header.deviceName, header.messageType, reason)
+
+    def _refuseMessage(self, deviceName: str, messageType: str, reason: str) -> None:
+        with self._lock:
+            self._messages.append(ReceivedMessage(self._clock(), deviceName, messageType,
+                                                  refusal=reason))

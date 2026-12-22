@@ -8,6 +8,7 @@ $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."
 $pythonPath = Join-Path $repositoryRoot ".venv\Scripts\python.exe"
 $qualityScriptPath = Join-Path $PSScriptRoot "run-python-quality.ps1"
 $simulatorTestsPath = Join-Path $repositoryRoot "tools\simulators\tests\run_tests.py"
+$processingTestsPath = Join-Path $repositoryRoot "tools\processing\tests\run_tests.py"
 
 if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
     Write-Host "ERROR: The repository virtual environment is missing: $pythonPath" -ForegroundColor Red
@@ -19,7 +20,8 @@ if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
 
 $steps = @(
     @{ Name = "Python quality"; Run = { & $qualityScriptPath } },
-    @{ Name = "Simulator tests"; Run = { & $pythonPath $simulatorTestsPath } }
+    @{ Name = "Simulator tests"; Run = { & $pythonPath $simulatorTestsPath } },
+    @{ Name = "Processing tests"; Run = { & $pythonPath $processingTestsPath } }
 )
 
 $summary = @()

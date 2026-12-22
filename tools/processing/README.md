@@ -1,0 +1,232 @@
+# Processing processes
+
+Processes that `ADR-0008` places outside Slicer. They run under the
+repository-root `.venv`, import no `slicer`, and are prototype software, not
+clinically validated.
+
+| File | What it is |
+| --- | --- |
+| `stratum_processing/distributor.py` | The HS cube distributor (`SLIA-047`) |
+| `stratum_processing/links.py` | One consumer port: its own socket server, one client at a time |
+| `stratum_processing/protocol.py` | Ports, device names, keys and states of the processing contract, version 1.0 |
+| `stratum_processing/shared.py` | Loads SLIAFlow's cube reader and the simulators' transport in place |
+| `measure_distributor.py` | The full-size measurement of `SLIA-047` requirement 5 |
+| `tests/` | `unittest` tests, run by `tests/run_tests.py` |
+
+The contract is `docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md`. Where this
+file and the contract differ, the contract wins.
+
+## Setup
+
+The distributor needs what the simulators need:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r tools\processing\requirements.txt
+```
+
+## The distributor
+
+It is the one client of the app's HS cube port (18946). It reads that port
+with SLIAFlow's own reader, `SLIAFlowReceivedCube.HsCubeReader`, so the
+distributor and SLIAFlow accept a cube by one rule. Each cube it accepts gets a
+new capture ID (`uuid4().hex`), and it sends the cube whole to:
+
+| Port | Consumer |
+| --- | --- |
+| 18951 | Slicer (SLIAFlow's HS Cube row, with its port set to 18951) |
+| 18952 | UC1 |
+| 18953 | UC2 |
+
+It sends nothing to the app. It changes neither the pixels nor the origin the
+sender declared, and it does not calibrate.
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe -m stratum_processing.distributor
+```
+
+Every line it prints starts with `[distributor]`. It prints `ready. Press
+Ctrl+C to stop.` once its three ports listen, `Cube complete: capture ID ...`
+for each cube, and its peak memory when it stops. `--help` lists the options:
+other hosts and ports, `--byte-budget-mb`, `--send-timeout` and `--duration`.
+The consumer ports listen on 127.0.0.1 unless `--listen-host` says otherwise.
+
+To run it with the stand-in, or against the real app:
+
+```powershell
+.\scripts\development\run-separated-session.ps1
+.\scripts\development\run-separated-session.ps1 -Cube input\S-N-002-01\S-N-002-01\raw_data.hdr
+.\scripts\development\run-separated-session.ps1 -RealApp -AppHost <app address>
+```
+
+The script labels each process's lines, stops both when either exits, and
+stops both with Ctrl+C.
+
+### Which bands make a cube
+
+The contract's section 5: bands 1 to N, each the next, on one connection, with
+the same cube-level metadata (origin, simulation detail, sender capture ID).
+Only band 1 starts a cube. A band that is not the next, a change of form or
+metadata, a lost connection or 10 s without a band drops the pending cube, and
+the distributor prints which bands it had. So does any message on the app's
+port that is refused, other than a STRING, for example one whose CRC does not
+match: it may have been a band. Bands after it are dropped until a valid band 1.
+
+A band is refused unless it is an IMAGE named `HsCube` (contract section 3),
+with coordinate system code 1 (RAS) or 2 (LPS) and a finite matrix whose
+direction and spacing columns span a volume, and with a wavelength, if it
+declares one, that is a finite decimal number. A band without a wavelength may
+take the workers' 109-band fallback; a malformed one must not, so it is
+refused rather than read as none. A declared wavelength is passed on as the
+sender wrote it, every digit.
+
+The connection to the app may be silent between messages for as long as it
+likes. Once a message has begun, 10 s without a byte closes the connection, and
+the distributor connects again: the rest of that message may never come. A
+cube whose memory cannot be allocated, even with room in the budget, is
+dropped and reported like one over the budget, and the next band 1 tries again.
+
+A complete cube that a newer one replaced before the distributor took it is
+reported as dropped too. That happens only with cubes small enough to arrive
+within one 10 ms poll of each other.
+
+Known limit: a sender that gives no sender capture ID (the real app today)
+cannot be told apart band by band. If capture A stops after band 2 and capture
+B goes on from band 3, the bands still look like one cube. The stand-in sends
+`SLIAFlow.SenderCaptureId`, so this case is tested with it.
+
+### What each consumer gets
+
+- A consumer that connects late gets the newest cube at once, if one is held.
+- Cubes are offered to each consumer in the order they completed. A replay to
+  a late consumer, or a `CaptureRequest`, is offered under the same lock as a
+  new cube, so it can never replace a newer cube.
+- Each consumer gets each cube once. A consumer still being sent cube A when
+  cube B is complete gets B next. A newer cube replaces one not yet started,
+  and the one it replaced is reported as skipped (`DistributorStatus`, state
+  `skipped`).
+- UC1 and UC2 may ask for the latest cube again with a `CaptureRequest`. Only
+  the latest capture ID is accepted; any other gets `CaptureReply` with state
+  `skipped` and a reason naming the capture the distributor holds.
+- Free text, such as the simulation detail, is passed on unchanged, including
+  text that is not ASCII, which is sent as UTF-8.
+- Slicer keeps the cube it holds when the distributor sends it again after a
+  reconnection (contract section 10): the same distributor capture ID is not
+  received again, so its preview and spectrum stay.
+- A consumer that reads nothing for `--send-timeout` seconds (default 10) is
+  disconnected, mid-frame if need be, so that it cannot hold the others back.
+  The distributor reports that, but not each cube it then missed: a consumer
+  that is not connected gets no per-cube report. When it connects again it gets
+  the newest cube (contract section 10).
+
+### Memory
+
+The distributor holds at most 3 cubes, and their pixels may take at most the
+byte budget, 4 GiB by default (`--byte-budget-mb`). To make room it releases
+the oldest cube that is not the newest: a consumer waiting for it is reported
+as skipped, and a consumer still being sent it is disconnected. A cube that
+does not fit even then is not read into memory, and the distributor says why.
+
+When a cube completes, at most one older cube may still be sent (contract
+section 13). If consumers are still being sent two or more older cubes, all
+but the newest of them are released, and a consumer being sent one of those is
+disconnected. A connection is closed only for the cube it is sending at that
+moment, never for the one it moves on to. A release takes effect within
+0.25 s, even when the consumer has stopped reading.
+
+These defaults were kept after the measurements below. Raw cubes sent back to
+back are the largest case: the distributor held two, 3679 MB, inside 4 GiB,
+with a private peak of about 4.4 GB including temporary allocations
+(see Measurements).
+That leaves little room on this 16 GB laptop, which paged during those runs; on
+a computer with less free memory, lower the budget with `--byte-budget-mb`.
+A 10 s timeout cut a consumer that had stopped reading without cutting one that
+reads at the measured speed.
+
+## Measurements
+
+`measure_distributor.py` sends a capture from `input\` through the stand-in
+and the distributor to three consumers, each its own process, and checks that
+every consumer received the file byte for byte under one capture ID per cube.
+With `--slow-consumer`, UC2 connects and reads nothing. With `--cubes` above 1
+the cubes are sent back to back. The stand-in sends each cube once
+(`--cube-count`), so a cube cut off upstream is lost, not sent again. The script
+exits 1 unless every cube went out whole on the distributor's one connection
+to the stand-in, nothing was refused or dropped on the way, every reading
+consumer received every cube, equal to the file, under Slicer's capture IDs,
+and the consumers and interrupted producer processes exit successfully.
+The sender exiting while consumers are waiting fails the run. The consumer
+wait ends at its overall deadline or 60 s after the sender reports completion,
+whichever comes first.
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe measure_distributor.py S-N-002-01
+..\..\.venv\Scripts\python.exe measure_distributor.py S-N-002-01 --raw
+..\..\.venv\Scripts\python.exe measure_distributor.py S-N-002-01 --no-direct --cubes 5 --slow-consumer
+..\..\.venv\Scripts\python.exe measure_distributor.py S-N-002-01 --raw --no-direct --cubes 3
+```
+
+Measured on 2026-12-21 on this laptop (16 GB, about 2.1-2.6 GB free during the
+runs) with captures S-N-002-04 and S-N-002-01 only. Times run from the
+stand-in's first band to the whole cube at the consumer; the stand-in sends one
+band every 0.1 s.
+
+| Cube | Direct to one reader | Through the distributor, each consumer | Distributor sending, per consumer | Distributor peak memory |
+| --- | --- | --- | --- | --- |
+| S-N-002-04 calibrated, float32, 1080 x 1080 x 109, 485 MB | 15.8 s | 19.2-19.7 s | 4.8-5.3 s | working set 569 MB, private 1042 MB, 1 cube held |
+| S-N-002-01 calibrated, float32, 1301 x 1080 x 109, 584 MB | 16.0 s | 21.1-21.6 s | 5.8-6.2 s | working set 679 MB, private 1153 MB, 1 cube held |
+| S-N-002-01 raw, uint16, 4096 x 2160 x 109, 1839 MB | 20.8 s | 43.6-44.2 s | about 23 s | working set 2055 MB, private 2548 MB, 1 cube held |
+
+With 5 calibrated S-N-002-01 cubes and UC2 reading nothing, Slicer and UC1 received all
+5, each equal to the file under its own capture ID, and UC2 was disconnected
+after 10 s. The distributor held at most 2 cubes, 1168 MB, with 1737 MB
+private.
+
+Before the SLIA-047 review, the stand-in sent a cube again after a cut, and
+the benchmark passed on eventual delivery: with 3 raw S-N-002-01 cubes back to
+back every consumer received all 3, while the stand-in had cut the distributor
+3 or 4 times per cube and begun those cubes again. The distributor held at most
+2 cubes, 3679 MB, with a private peak of about 4.4 GB.
+
+Since the review the stand-in sends each cube once, and the benchmark fails on
+any cut. Measured on 2026-12-22:
+
+| Run | Result |
+| --- | --- |
+| S-N-002-04 calibrated, 1 cube | exit 0: sent whole on one connection, equal at all three consumers, 20.9-21.4 s after the first band |
+| S-N-002-04 calibrated, 2 cubes back to back | exit 1, twice: the stand-in cut the distributor after band 12 or 13 of the second cube, while the first was being sent to the three consumers; the second cube was lost |
+| S-N-002-01 raw, 3 cubes back to back | exit 1: cut after bands 3 and 4 of the second and third cubes; only the first arrived. Peak 2 cubes, 3679 MB, private 4423 MB |
+
+Those failures used pyigtl's 10 ms deadline for an entire band write. The
+stand-in now uses a five-second write-progress timeout on HS Cube and still
+sends each requested capture once. The distributor runs as one process.
+Live acquisition behavior remains unverified.
+
+With the updated sender, the strict three-capture raw run exited 0. All three
+consumers received every cube byte-for-byte, with matching capture IDs and one
+upstream connection. The distributor held at most two payloads, 3679 MiB, and
+reported a peak of 4423 MiB private memory. The five-capture calibrated run
+with UC2 stalled also exited 0. Slicer and UC1 received all five cubes in
+order on one upstream connection. UC2 was cut after ten seconds and the
+peak held payload was 1168 MiB.
+
+The delay is the sending after the cube is complete: the distributor cannot
+send a cube before it has every band. Most of what remains per consumer is the
+reader's CRC-64 of each band, about 30 ms a band.
+
+## Tests
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe tests\run_tests.py
+```
+
+`test_capture_rule.py` checks the section 5 rule and the band checks on
+SLIAFlow's reader, without sockets except two tests of the reader on 127.0.0.1:
+its handoff, and a message cut off midway. `test_distributor.py` runs the distributor in the test process against
+a raw sender or the stand-in, with consumers that read the wire through a
+parser of their own, on 127.0.0.1 only; one test drives a single consumer port
+with a client that reads and discards. Their cubes are small placeholder
+arrays that stand for no imagery. The fast checks
+(`scripts/development/run-fast-checks.ps1`) run these tests.

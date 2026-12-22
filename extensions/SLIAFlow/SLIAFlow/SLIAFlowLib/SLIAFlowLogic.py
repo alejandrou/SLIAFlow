@@ -101,6 +101,11 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
     # SLIA-036: the last complete cube received from the app's HS Cube port, and
     # where Capture writes it for UC1 and UC2 (owner decision 3). One of each.
     RECEIVED_CUBE_OWNER = "ReceivedCube"
+    # SLIA-047: the distributor's capture ID of a received cube. Capture gives
+    # its own run a new capture ID; this one stays, so that the cube can still
+    # be matched to the distributor's and to the messages about it (contract
+    # section 4).
+    DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE = "SLIAFlow.DistributorCaptureId"
     RECEIVED_RUN_RELATIVE_PATH = Path("workspace") / "received-cube"
     # Written when no wavelengths are sent: a 109-band cube is taken to be on
     # IUMA's LCTF grid (ADR-0004 context), and nothing else is assumed.
@@ -174,6 +179,9 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         self.connections = SLIAFlowConnections()
         # SLIA-036: a received cube is assembled straight into a volume's image.
         self.connections.allocateCube = self.allocateReceivedCube
+        # SLIA-047: the distributor's cube sent again after a reconnection is
+        # not received again, so its preview and spectrum stay.
+        self.connections.isCubeAlreadyReceived = self.holdsReceivedCube
         self._calibratedCubeHeaderOverride = None
         # ADR-0006: the recorded capture Capture reads, by ID. It is kept here
         # and not in the parameter node, so a saved scene does not carry it
@@ -1074,6 +1082,21 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         return None
 
     @classmethod
+    def holdsReceivedCube(cls, cube) -> bool:
+        """Whether the received cube is already the distributor's capture `cube` carries.
+
+        The distributor sends its newest cube, under its capture ID, to a
+        client that connects again (contract section 10). That ID is kept in
+        `DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE`, which a Capture leaves unchanged.
+        A cube from the app itself has no such ID and is always new.
+        """
+        if not cube.captureId:
+            return False
+        node = cls.receivedCubeNode()
+        return (node is not None
+                and node.GetAttribute(cls.DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE) == cube.captureId)
+
+    @classmethod
     def acceptReceivedCube(cls, cube):
         """Put a complete received cube (an AssembledCube) into the module-owned volume.
 
@@ -1082,6 +1105,8 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         A 109-band cube is given the LCTF grid, marked as assumed; any other
         band count has no wavelengths. A cube whose messages said it was
         simulated (the stand-in) keeps that, with the stand-in's own detail.
+        A cube from the distributor keeps the distributor's capture ID, also in
+        `DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE`, which a Capture leaves unchanged.
         The previous received cube is replaced, and freed, once this one is in.
         """
         node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode")
@@ -1103,8 +1128,14 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
             node.SetAttribute(DATA_ORIGIN_ATTRIBUTE, origin)
             node.SetAttribute(RECORDED_CASE_ATTRIBUTE, RECEIVED_CUBE_NAME)
             node.SetAttribute(SIMULATION_DETAIL_ATTRIBUTE, detail)
-            # Until a Capture uses it, the cube is its own reception.
-            node.SetAttribute(CAPTURE_ID_ATTRIBUTE, cls.newCaptureId())
+            # The distributor's capture ID names the cube (SLIA-047, contract
+            # section 4). From the app directly, the cube is its own reception.
+            # A Capture then gives the cube its run's ID; the distributor's
+            # stays in its own attribute.
+            node.SetAttribute(CAPTURE_ID_ATTRIBUTE,
+                              cube.captureId or cls.newCaptureId())
+            if cube.captureId:
+                node.SetAttribute(cls.DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE, cube.captureId)
             if cube.bands == len(LCTF_WAVELENGTHS_NM):
                 node.SetAttribute(WAVELENGTHS_ATTRIBUTE,
                                   ",".join(f"{value:g}" for value in LCTF_WAVELENGTHS_NM))

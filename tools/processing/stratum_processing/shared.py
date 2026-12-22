@@ -1,0 +1,34 @@
+"""The code the processing side shares with SLIAFlow and the stand-in, loaded in place.
+
+There is one reader of the app's HS cube stream, `SLIAFlowReceivedCube` in
+SLIAFlowLib, and one sender, `stratum_sim.igtl_transport`. Neither is copied
+here (SLIA-047 requirement 2). SLIAFlowLib's `__init__` imports Slicer, so the
+package is registered without running it, as `scripts/development/check-captures.py`
+does, and only `SLIAFlowReceivedCube`, which needs nothing from Slicer, is
+imported from it. `tools/simulators` is put on the path for `stratum_sim`.
+
+Both are found by their place in the repository: moving either breaks this
+module, and every processing test fails on its import.
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+SLIAFLOW_LIB = REPOSITORY_ROOT / "extensions" / "SLIAFlow" / "SLIAFlow" / "SLIAFlowLib"
+SIMULATORS_ROOT = REPOSITORY_ROOT / "tools" / "simulators"
+
+if "SLIAFlowLib" not in sys.modules:
+    _library = types.ModuleType("SLIAFlowLib")
+    _library.__path__ = [str(SLIAFLOW_LIB)]
+    sys.modules["SLIAFlowLib"] = _library
+if str(SIMULATORS_ROOT) not in sys.path:
+    sys.path.insert(0, str(SIMULATORS_ROOT))
+
+from SLIAFlowLib import SLIAFlowReceivedCube as receivedCube  # noqa: E402
+from stratum_sim import contract, igtl_transport  # noqa: E402
+
+__all__ = ["REPOSITORY_ROOT", "contract", "igtl_transport", "receivedCube"]

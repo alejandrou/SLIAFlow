@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy
 import pyigtl
@@ -295,6 +296,49 @@ class StandInAppFormTest(unittest.TestCase):
                 standIn.stop()
         return records, values
 
+    def test_eachCubeCarriesASenderCaptureIdOfItsOwn(self):
+        """SLIA-047, contract section 5: the sender's own ID on every band, new for each cube."""
+        with tempfile.TemporaryDirectory() as folder:
+            header, _values = writeFixtureCube(Path(folder))
+            cube = iuma_app_standin.readCube(header)
+            standIn = support.startOnFreePorts(lambda basePort: startedStandIn(
+                cube, basePort=basePort, bandInterval=0.0, cubeInterval=0.0))
+            try:
+                records = receiveRecords(standIn.basePort + 2,
+                                         count=2 * len(FIXTURE_WAVELENGTHS))
+            finally:
+                standIn.stop()
+        ids = [record["metadata"].get(contract.METADATA_SENDER_CAPTURE_ID_KEY)
+               for record, _pixels in records]
+        first, second = ids[:len(FIXTURE_WAVELENGTHS)], ids[len(FIXTURE_WAVELENGTHS):]
+        self.assertEqual(len(set(first)), 1, ids)
+        self.assertEqual(len(set(second)), 1, ids)
+        self.assertNotEqual(first[0], second[0], "Two cubes were sent under one capture ID")
+        self.assertRegex(first[0], r"^[0-9a-f]{32}$")
+
+    def test_cubeCountSendsThatManyCubesThenNone(self):
+        """SLIA-047 review: `--cube-count` sends each cube once, so a benchmark sees every cut."""
+        with tempfile.TemporaryDirectory() as folder:
+            header, values = writeFixtureCube(Path(folder))
+            cube = iuma_app_standin.readCube(header)
+            standIn = support.startOnFreePorts(lambda basePort: startedStandIn(
+                cube, basePort=basePort, bandInterval=0.0, cubeInterval=0.0, cubeCount=1))
+            try:
+                records = receiveRecords(standIn.basePort + 2, count=len(FIXTURE_WAVELENGTHS))
+                # A client that connects next gets nothing: the cube is not sent again.
+                with self.assertRaisesRegex(AssertionError, "Timed out"):
+                    receiveRecords(standIn.basePort + 2, count=1, timeoutSec=1.5)
+            finally:
+                standIn.stop()
+        self.assertEqual([record["image"]["subvolumeOffset"][2] for record, _pixels in records],
+                         list(range(len(FIXTURE_WAVELENGTHS))))
+        for offset, (_record, pixels) in enumerate(records):
+            numpy.testing.assert_array_equal(pixels, values[offset])
+        self.assertEqual(iuma_app_standin._parseArguments(["--cube-count", "2"]).cube_count, 2)
+        self.assertIsNone(iuma_app_standin._parseArguments([]).cube_count)
+        with self.assertRaises(ValueError):
+            iuma_app_standin.StandIn(cube, cubeCount=0)
+
     def test_appHeaderSendsVersion1WithoutMetadata(self):
         records, values = self._sendOneCube(appHeader=True)
         for offset, (record, pixels) in enumerate(records):
@@ -397,6 +441,39 @@ class ImageStreamServerDeliveryTest(unittest.TestCase):
         self.assertTrue(self.pyigtlServer._send_queued_message_from_socket(accepting))
         self.assertTrue(accepting.data)
         self.assertEqual(self.server.writtenMessageCount, 1)
+
+    def test_cubeWriteKeepsSendingAfterPartialProgress(self):
+        self.pyigtlServer.sendProgressTimeoutSec = 5.0
+        self._queue()
+        expected = self.pyigtlServer.outgoing_messages[0].pack()
+        sent = bytearray()
+
+        def sendPartial(view):
+            self.assertEqual(len(view), len(expected) - len(sent))
+            sent.extend(view[:7])
+            return min(7, len(view))
+
+        stream = Mock(spec=socket.socket)
+        stream.gettimeout.return_value = 0.01
+        stream.send.side_effect = sendPartial
+        self.assertTrue(self.pyigtlServer._send_queued_message_from_socket(stream))
+        self.assertEqual(sent, expected)
+        self.assertEqual(self.server.writtenMessageCount, 1)
+        self.assertEqual([call.args for call in stream.settimeout.call_args_list],
+                         [(5.0,), (0.01,)])
+        stream.sendall.assert_not_called()
+
+    def test_cubeWriteStallDoesNotCountAsWritten(self):
+        self.pyigtlServer.sendProgressTimeoutSec = 5.0
+        self._queue()
+        stream = Mock(spec=socket.socket)
+        stream.gettimeout.return_value = 0.01
+        stream.send.side_effect = [7, socket.timeout("no write progress")]
+        with self.assertRaises(socket.timeout):
+            self.pyigtlServer._send_queued_message_from_socket(stream)
+        self.assertEqual(stream.send.call_count, 2)
+        self.assertEqual(self.server.writtenMessageCount, 0)
+        stream.settimeout.assert_called_with(0.01)
 
     def test_messagesQueuedForAClientThatLeftAreNotKeptForTheNext(self):
         self._queue()

@@ -4238,8 +4238,10 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             return base
         raise AssertionError("No three consecutive free local ports were found.")
 
-    def _startVenvPython(self, arguments, description, readyLine) -> VenvProcess:
-        """Start the repository .venv Python and wait until it is ready, has ended, or times out.
+    def _startVenvPython(self, arguments, description, readyLine,
+                         folder="simulators") -> VenvProcess:
+        """Start the repository .venv Python in tools/`folder` and wait until it is ready,
+        has ended, or times out.
 
         Ready means it printed `readyLine` as a whole line and still runs. The
         result says which in `ready`; a start that is not ready does not fail
@@ -4256,7 +4258,7 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                        if not key.upper().startswith("PYTHON")}
         environment["PYTHONUNBUFFERED"] = "1"
         started = VenvProcess(subprocess.Popen(
-            [str(python)] + arguments, cwd=str(root / "tools" / "simulators"),
+            [str(python)] + arguments, cwd=str(root / "tools" / folder),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)), description)
         deadline = time.monotonic() + self.CONNECTION_TIMEOUT_SEC
@@ -5487,13 +5489,15 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         module = self._receivedCubeModule()
         return module.parseBandMessage(module.parseHeader(packed[:58]), packed[58:])
 
-    def _band(self, values, offset, *, bands, simulated=False):
+    def _band(self, values, offset, *, bands, simulated=False, senderCaptureId=None):
         """A band as the parser hands it to the assembler."""
         values = np.asarray(values)
         lines, samples = values.shape
         metadata = {"SLIAFlow.DataOrigin": "simulated"} if simulated else {}
+        if senderCaptureId is not None:
+            metadata["SLIAFlow.SenderCaptureId"] = senderCaptureId
         return self._receivedCubeModule().BandMessage(
-            "HsCube", 2 if simulated else 1, metadata, values.dtype, samples, lines, bands, offset,
+            "HsCube", 2 if metadata else 1, metadata, values.dtype, samples, lines, bands, offset,
             values)
 
     @staticmethod
@@ -5612,12 +5616,16 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                     self._parsedBand(self._packedBand(**packing))
                 self.assertIn(fragment, str(raised.exception))
 
-        # Through the reader: a refused message leaves the cube being received as it was.
+        # Through the reader: a refused message ends the cube being received
+        # (contract section 5), and reception resumes at a valid band 1.
         values = np.arange(3 * 12, dtype=np.uint16).reshape(3, 3, 4)
-        stream = (self._packedBand(values[0], bands=3, offset=0)
+        whole = b"".join(self._packedBand(values[offset], bands=3, offset=offset)
+                         for offset in range(3))
+        stream = (self._packedBand(values[0] + 1, bands=3, offset=0)
                   + self._packedBand(values[1] + 1, bands=3, offset=1, crc=1)
-                  + self._packedBand(values[1], bands=3, offset=1)
-                  + self._packedBand(values[2], bands=3, offset=2))
+                  + self._packedBand(values[1] + 1, bands=3, offset=1)
+                  + self._packedBand(values[2] + 1, bands=3, offset=2)
+                  + whole)
         with self._rawSender(stream) as port:
             reader = module.HsCubeReader("127.0.0.1", port)
             reader.start()
@@ -5627,11 +5635,12 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             finally:
                 reader.stop()
         self.assertEqual([message.refusal is not None for message in messages],
-                         [False, True, False, False])
+                         [False, True, False, False, False, False, False])
         self.assertIn("CRC", messages[1].refusal)
         np.testing.assert_array_equal(completed.values, values)
 
     def test_receivedCubeAssemblesBandsByOffset(self) -> None:
+        """Each band goes to its offset, and a cube is bands 1 to N in order (contract 5)."""
         module = self._receivedCubeModule()
         for dtype in (np.uint16, np.float32):
             with self.subTest(dtype=np.dtype(dtype).name):
@@ -5639,8 +5648,8 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                 assembler = module.CubeAssembler()
                 assembler.connectionOpened()
                 completed = [assembler.accept(self._band(cube[offset], offset, bands=4),
-                                              now=float(index))
-                             for index, offset in enumerate((2, 0, 3, 1))]
+                                              now=float(offset))
+                             for offset in range(4)]
                 self.assertEqual(completed[:3], [None, None, None])
                 self.assertIsNotNone(completed[3], "Every band arrived and no cube was handed over")
                 np.testing.assert_array_equal(completed[3].values, cube)
@@ -5648,6 +5657,13 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                 progress = assembler.progress()
                 self.assertEqual((progress.bandsReceived, progress.bandsDeclared,
                                   progress.complete), (4, 4, True))
+        # SLIA-047: every band arrived, but out of order, so not as one capture.
+        cube = np.arange(4 * 3 * 5, dtype=np.uint16).reshape(4, 3, 5)
+        assembler = module.CubeAssembler()
+        assembler.connectionOpened()
+        completed = [assembler.accept(self._band(cube[offset], offset, bands=4), now=float(index))
+                     for index, offset in enumerate((2, 0, 3, 1))]
+        self.assertEqual(completed, [None] * 4, "Bands out of order were handed over as a cube")
         assembler = module.CubeAssembler()
         assembler.connectionOpened()
         bigEndian = np.array([[1, 258]], dtype=">u2")
@@ -5736,6 +5752,163 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             completed = assembler.accept(self._band(second[offset], offset, bands=5),
                                          now=2.0 + 0.1 * offset)
         np.testing.assert_array_equal(completed.values, second)
+
+    # SLIA-047: where a capture begins and ends, by the processing contract's
+    # section 5 (docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md). Captures
+    # A and B are placeholder cubes of three bands, all 1 and all 2.
+
+    def _captureBands(self, sequence, *, senderCaptureIds=None):
+        """Feed (capture, band number) pairs one second apart; the cubes handed over."""
+        module = self._receivedCubeModule()
+        assembler = module.CubeAssembler(idleSec=10.0)
+        assembler.connectionOpened()
+        cubes = []
+        for index, (capture, number) in enumerate(sequence):
+            values = np.full((3, 4), capture, dtype=np.float32)
+            senderCaptureId = None if senderCaptureIds is None else senderCaptureIds[index]
+            cube = assembler.accept(self._band(values, number - 1, bands=3,
+                                               senderCaptureId=senderCaptureId),
+                                    now=float(index))
+            if cube is not None:
+                cubes.append(cube)
+        return assembler, cubes
+
+    def test_receivedCubeNeverMixesTwoCaptures(self) -> None:
+        """A1, A3, B2 is no cube, its missing bands named; A1, A3, B1, B2, B3 is B alone."""
+        assembler, cubes = self._captureBands([(1, 1), (1, 3), (2, 2)])
+        self.assertEqual(cubes, [], "Bands of two captures were handed over as one cube")
+        assembler.connectionLost()
+        self.assertEqual([dropped.detail for dropped in assembler.takeDropped()],
+                         ["Missing bands: 2.", "Missing bands: 1, 3."])
+
+        _assembler, cubes = self._captureBands([(1, 1), (1, 3), (2, 1), (2, 2), (2, 3)])
+        self.assertEqual(len(cubes), 1)
+        np.testing.assert_array_equal(cubes[0].values, np.full((3, 3, 4), 2, dtype=np.float32))
+
+    def test_receivedCubeSenderCaptureIdSeparatesCaptures(self) -> None:
+        """A1, A2, B3 is no cube when the sender names its captures, or names only some bands."""
+        for ids in (["a", "a", "b"], ["a", "a", None], [None, "a", "a"]):
+            with self.subTest(senderCaptureIds=ids):
+                _assembler, cubes = self._captureBands([(1, 1), (1, 2), (2, 3)],
+                                                       senderCaptureIds=ids)
+                self.assertEqual(cubes, [])
+
+    def test_receivedCubeWithoutSenderCaptureIdTheKnownLimitStays(self) -> None:
+        """ADR-0008's known limit, recorded: A1, A2, B3 without the sender's IDs is one cube.
+
+        The app's stream marks neither the start nor the end of a capture, so a
+        capture that lost its last band followed by one that lost exactly the
+        bands before it cannot be told from one capture.
+        """
+        _assembler, cubes = self._captureBands([(1, 1), (1, 2), (2, 3)])
+        self.assertEqual(len(cubes), 1)
+        np.testing.assert_array_equal(cubes[0].values[:, 0, 0], [1, 1, 2])
+
+    def test_receivedCubeRefusesABadCaptureId(self) -> None:
+        """A band with the distributor's capture ID must say which contract it follows."""
+        module = self._receivedCubeModule()
+        band = np.zeros((3, 4), dtype=np.float32)
+        captureId = "0123456789abcdef0123456789abcdef"
+        accepted = self._parsedBand(self._packedBand(
+            band, bands=5, offset=2, headerVersion=2,
+            metadata={"SLIAFlow.CaptureId": captureId, "SLIAFlow.ContractVersion": "1.0"}))
+        self.assertEqual(accepted.metadata["SLIAFlow.CaptureId"], captureId)
+        for defect, metadata, fragment in (
+            ("no contract version", {"SLIAFlow.CaptureId": captureId}, "contract version"),
+            ("another major version", {"SLIAFlow.CaptureId": captureId,
+                                       "SLIAFlow.ContractVersion": "2.0"}, "contract version 2.0"),
+            ("not 32 hexadecimal characters", {"SLIAFlow.CaptureId": "A1",
+                                               "SLIAFlow.ContractVersion": "1.0"}, "capture ID A1"),
+        ):
+            with self.subTest(defect=defect):
+                with self.assertRaises(module.RefusedMessage) as raised:
+                    self._parsedBand(self._packedBand(band, bands=5, offset=2, headerVersion=2,
+                                                      metadata=metadata))
+                self.assertIn(fragment, str(raised.exception))
+
+    def _packedString(self, text, *, deviceName, metadata) -> bytes:
+        """A header version 2 STRING, packed from the OpenIGTLink layout."""
+        import struct
+
+        encoded = text.encode()
+        content = struct.pack("> H H", 3, len(encoded)) + encoded
+        entries = b"".join(struct.pack("> H H I", len(key.encode()), 3, len(value.encode()))
+                           for key, value in metadata.items())
+        metadataHeader = struct.pack("> H", len(metadata)) + entries
+        metadataBody = b"".join(key.encode() + value.encode() for key, value in metadata.items())
+        body = (struct.pack("> H H I I", 12, len(metadataHeader), len(metadataBody), 0)
+                + content + metadataHeader + metadataBody)
+        header = struct.pack("> H 12s 20s I I Q Q", 2, b"STRING", deviceName.encode(), 0, 0,
+                             len(body), self._bitwiseCrc64(body))
+        return header + body
+
+    def test_distributorStatusIsShownOnTheHsCubeRow(self) -> None:
+        """SLIA-047: the distributor's status on the HS Cube port is its text, not a refusal."""
+        text = "Dropped an incomplete cube of 109 bands. Missing bands: 57."
+        status = self._packedString(text, deviceName="DistributorStatus", metadata={
+            "SLIAFlow.ContractVersion": "1.0", "SLIAFlow.State": "skipped",
+            "SLIAFlow.Reason": text})
+        _, widget = self._moduleRepresentationAndWidget()
+        widget.initializeParameterNode()
+        with self._rawSender(status) as port, self._connectionSettings(
+                widget, liveViewPort=0, stereoPort=0, hsCubePort=port, expectedBands=109):
+            widget._onConnectClicked()
+            try:
+                shown = self._waitInTheEventLoop(
+                    lambda: any(text in row["lastMessage"] for row in self._connectionRows(widget)),
+                    self.CONNECTION_TIMEOUT_SEC, 100)
+                rows = self._connectionRows(widget)
+                self.assertTrue(shown, f"The status text is not on the HS Cube row: {rows}")
+                (row,) = [row for row in rows if text in row["lastMessage"]]
+                self.assertNotIn("Refused", widget.ui.connectionsDetailLabel.text)
+                self.assertNotEqual(row["state"], self.STATE_ERROR)
+            finally:
+                widget._onConnectClicked()
+
+    DISTRIBUTOR_READY_LINE = "[distributor] ready. Press Ctrl+C to stop."
+
+    def test_receivedCubeFromTheDistributorKeepsItsCaptureId(self) -> None:
+        """SLIA-047: the stand-in's cube, through the distributor, keeps the distributor's ID."""
+        import re
+
+        _, widget = self._moduleRepresentationAndWidget()
+        widget.initializeParameterNode()
+        with self._runningStandIn() as standIn:
+            for attempt in range(1, self.STAND_IN_START_ATTEMPTS + 1):
+                slicerPort = self._freeBasePort()
+                started = self._startVenvPython(
+                    ["-m", "stratum_processing.distributor",
+                     "--app-port", str(standIn["basePort"] + 2), "--slicer-port", str(slicerPort),
+                     "--uc1-port", str(slicerPort + 1), "--uc2-port", str(slicerPort + 2)],
+                    "The distributor", self.DISTRIBUTOR_READY_LINE, folder="processing")
+                if started.ready:
+                    break
+                report = started.report()
+                started.stop()
+                if not (self.STAND_IN_PORT_TAKEN in report
+                        and attempt < self.STAND_IN_START_ATTEMPTS):
+                    self.fail(f"The distributor did not start.\n{report}")
+            with self._reportingVenvPython(started), self._connectionSettings(
+                    widget, **self._standInSettings(standIn, liveViewPort=0, stereoPort=0,
+                                                    hsCubePort=slicerPort)):
+                widget._onConnectClicked()
+                try:
+                    arrived = self._waitInTheEventLoop(
+                        lambda: widget.logic.receivedCubeNode() is not None,
+                        self.CONNECTION_TIMEOUT_SEC)
+                    self.assertTrue(arrived, f"No cube from the distributor; rows: "
+                                             f"{self._connectionRows(widget)}")
+                    node = widget.logic.receivedCubeNode()
+                    np.testing.assert_array_equal(slicer.util.arrayFromVolume(node),
+                                                  standIn["values"])
+                    printed = re.findall(r"capture ID ([0-9a-f]{32})", "".join(started.lines))
+                    self.assertTrue(printed, "The distributor printed no capture ID")
+                    self.assertEqual(node.GetAttribute("SLIAFlow.CaptureId"), printed[0])
+                    self.assertEqual(node.GetAttribute("SLIAFlow.DistributorCaptureId"),
+                                     printed[0])
+                    self.assertEqual(node.GetAttribute("SLIAFlow.DataOrigin"), "simulated")
+                finally:
+                    widget._onConnectClicked()
 
     def test_receivedCubeFromTheStandInInBothHeaderVersions(self) -> None:
         module = self._receivedCubeModule()
@@ -5873,14 +6046,18 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
 
     # --- The received cube in the module ------------------------------------
 
-    def _receivedCube(self, values, *, simulated=False, detail=None):
-        """A complete cube, in the image SLIAFlow assembles into, as the reader hands it over."""
+    def _receivedCube(self, values, *, simulated=False, detail=None, captureId=None):
+        """A complete cube, in the image SLIAFlow assembles into, as the reader hands it over.
+
+        `captureId` is the distributor's, as its bands carry it; None is a cube
+        from the app itself.
+        """
         values = np.asarray(values)
         image, view = SLIAFlowLogic.allocateReceivedCube(*values.shape, values.dtype)
         view[...] = values
         return self._receivedCubeModule().AssembledCube(
             image, view, "HsCube", simulated, detail, host="127.0.0.1", port=18946,
-            receivedAt=self.RECEIVED_AT)
+            receivedAt=self.RECEIVED_AT, captureId=captureId)
 
     def _deliverReceivedCube(self, widget, cube):
         """Hand a completed cube to the widget the way the Connections timer does."""
@@ -6098,6 +6275,85 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             self.assertIn("the cube received from the app", widget.ui.statusLabel.text)
             self.assertIn("received from the app", widget.ui.resultStatusLabel.text)
             self.assertNotIn("recorded cube", widget.ui.resultStatusLabel.text.lower())
+
+    def test_captureOnADistributedCubeKeepsTheDistributorsCaptureId(self) -> None:
+        """SLIA-047 review: Capture gives its run an ID of its own and keeps the distributor's."""
+        distributorId = "0123456789abcdef0123456789abcdef"
+        with self._appSourceCaptureSession(uc2=True) as session:
+            widget = session["widget"]
+            node = self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(109), captureId=distributorId))
+            self.assertEqual(node.GetAttribute("SLIAFlow.DistributorCaptureId"), distributorId)
+            self._startFakeCamera(session)
+            self._showFrame(session, 10)
+            widget._onCaptureClicked()
+            self._assertCaptureRuns(widget)
+            self.assertNotEqual(widget._captureId, distributorId)
+            self.assertEqual(node.GetAttribute("SLIAFlow.CaptureId"), widget._captureId)
+            # The cube can still be matched to the distributor's cube and its messages.
+            self.assertEqual(node.GetAttribute("SLIAFlow.DistributorCaptureId"), distributorId)
+            self._finishUc2(session, seed=3)
+            self._finishCapture(session, seed=4)
+            self.assertEqual(node.GetAttribute("SLIAFlow.DistributorCaptureId"), distributorId)
+
+    def test_cubeFromTheAppHasNoDistributorCaptureId(self) -> None:
+        with self._widgetForReceivedCubes() as widget:
+            node = self._deliverReceivedCube(widget, self._receivedCube(self._floatCubeValues(5)))
+            self.assertIsNone(node.GetAttribute("SLIAFlow.DistributorCaptureId"))
+            self.assertRegex(node.GetAttribute("SLIAFlow.CaptureId"), r"^[0-9a-f]{32}$")
+
+    def test_aDistributedCubeSentAgainAfterAReconnectionIsKept(self) -> None:
+        """SLIA-047 review, contract section 10: Slicer ignores the distributor's replay.
+
+        The distributor sends its newest cube again, under its capture ID, to a
+        Slicer that connects again. It comes through the reader as a new cube;
+        the received node and what was made from it stay. A cube with another
+        capture ID, or one from the app itself, is new and replaces it.
+        """
+        module = self._receivedCubeModule()
+        distributorId = "0123456789abcdef0123456789abcdef"
+        otherId = "f" * 32
+        asked = "A spectrum the operator asked for"
+        with self._widgetForReceivedCubes() as widget:
+            connections = widget.logic.connections
+            previousSource = widget._parameterNode.cubeSource
+            widget._parameterNode.cubeSource = self.CUBE_SOURCE_APP
+
+            def throughTheReader(cube):
+                update = module.ReaderUpdate(module.STATE_CONNECTED, 0.0, [],
+                                             module.CubeProgress(5, 5, True), cube)
+
+                class OneUpdate:
+                    def poll(self):
+                        return update
+
+                connections._reader = OneUpdate()
+                try:
+                    connections._followReader(None, 0.0)
+                finally:
+                    connections._reader = None
+                widget._refreshConnections()
+                return widget.logic.receivedCubeNode()
+
+            try:
+                node = throughTheReader(self._receivedCube(self._floatCubeValues(5),
+                                                           captureId=distributorId))
+                widget.ui.spectrumLabel.setText(asked)
+                replay = self._receivedCube(self._floatCubeValues(5), captureId=distributorId)
+                self.assertTrue(widget.logic.holdsReceivedCube(replay))
+                self.assertEqual(throughTheReader(replay).GetID(), node.GetID())
+                self.assertEqual(widget.ui.spectrumLabel.text, asked)
+
+                fromTheApp = self._receivedCube(self._floatCubeValues(5))
+                self.assertFalse(widget.logic.holdsReceivedCube(fromTheApp))
+                newer = throughTheReader(self._receivedCube(self._floatCubeValues(5),
+                                                            captureId=otherId))
+                self.assertNotEqual(newer.GetID(), node.GetID())
+                self.assertEqual(newer.GetAttribute("SLIAFlow.DistributorCaptureId"), otherId)
+                self.assertNotEqual(widget.ui.spectrumLabel.text, asked,
+                                    "A new cube did not reset the spectrum")
+            finally:
+                widget._parameterNode.cubeSource = previousSource
 
     def test_outputsOfAReceivedCubeCarryItsProvenance(self) -> None:
         with self._appSourceCaptureSession(uc2=True) as session:
