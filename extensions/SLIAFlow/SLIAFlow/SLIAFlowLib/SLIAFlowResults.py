@@ -2,7 +2,9 @@
 
 ADR-0008 runs UC1 and UC2 outside Slicer. Each serves its own port, and Slicer
 is its client (contract sections 1, 6, 8 and 11): UC2 sends `UC2Status`
-STRINGs and, after each `finished`, its map as one `UC2Result` IMAGE.
+STRINGs and, after each `finished`, its map as one `UC2Result` IMAGE; UC1
+sends `UC1Status` and, after each `finished`, its five images as `UC1Result`
+IMAGEs, in a fixed order (SLIA-049).
 
 - `ResultLinkReader` is a socket thread, one link's client, as `HsCubeReader`
   is for the cube: every message is read whole, in order, with its own
@@ -51,6 +53,7 @@ from .SLIAFlowReceivedCube import (
     parseHeader,
     parseStringMessage,
 )
+from .SLIAFlowUc1Run import OUTPUT_FILE_NAMES as UC1_OUTPUT_FILES
 
 try:
     from slicer.i18n import tr as _
@@ -62,6 +65,9 @@ except ImportError:  # Outside Slicer, messages stay in English.
 CONTRACT_VERSION = "1.0"
 
 # Section 1: the processes' ports, and section 8: their device names.
+UC1_PORT = 18954
+UC1_STATUS_DEVICE = "UC1Status"
+UC1_RESULT_DEVICE = "UC1Result"
 UC2_PORT = 18956
 UC2_STATUS_DEVICE = "UC2Status"
 UC2_RESULT_DEVICE = "UC2Result"
@@ -344,6 +350,33 @@ class WorkerOutcome:
     @property
     def reason(self) -> str | None:
         return self.status.reason
+
+
+def provenanceText(origin: str | None, detail: str | None) -> str:
+    """An origin and its simulation detail, as a refusal quotes them."""
+    return f"{origin} ({detail})" if detail else str(origin)
+
+
+def uc1BundleRefusal(images) -> str | None:
+    """UC1's result is its five images, in the contract's order (section 6, ADR-0003 decision 5).
+
+    They are of one run on one cube, so they declare one origin and one
+    simulation detail.
+    """
+    files = tuple(image.outputFile for image in images)
+    if files != tuple(UC1_OUTPUT_FILES):
+        return _("UC1's result is {expected}, in that order, not {files}").format(
+            expected=", ".join(UC1_OUTPUT_FILES), files=", ".join(files) or _("no image"))
+    first = images[0]
+    for image in images[1:]:
+        if (image.dataOrigin, image.simulationDetail) != (first.dataOrigin, first.simulationDetail):
+            return _("its images do not declare one provenance: {firstFile} {first}, "
+                     "{file} {other}").format(
+                firstFile=first.outputFile,
+                first=provenanceText(first.dataOrigin, first.simulationDetail),
+                file=image.outputFile,
+                other=provenanceText(image.dataOrigin, image.simulationDetail))
+    return None
 
 
 def uc2BundleRefusal(images) -> str | None:

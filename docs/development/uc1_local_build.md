@@ -110,7 +110,9 @@ build/uc1/
       stratum.opt.exe
       stratum.opt.intermediate.exe
     input/<cube>/             raw.dat and raw.hdr: the mapped cube SLIAFlow
-                              writes at every Capture and gives UC1
+                              writes at every Capture and gives UC1;
+                              input/received-from-app/ for the UC1
+                              process (SLIA-049)
   expected/                   vendored source plus patches, for the hash check
   baseline-002-04/            a saved run on 002-04 (S-N-002-04), for check-uc1.py
 ```
@@ -263,7 +265,11 @@ does (`docs/development/uc1_performance.md`).
 its only argument and must run from `gpu_single_bsq/source`. For a uint16
 `raw.hdr` it also reads `whiteReference.dat` and `darkReference.dat` there; for a
 float32 one (data type 4, patch 0002) it reads `raw.dat` alone as calibrated
-reflectance. SLIAFlow gives it `build/uc1/UC1/input/<cube>`. Besides `imageRGB.bmp` and the three
+reflectance. SLIAFlow gives it `build/uc1/UC1/input/<cube>`. The UC1 process
+(`tools/processing/README.md`, `SLIA-049`) runs the same build with the same
+`SLIAFlowUc1Run` code and the same lock, `.uc1-runner.lock`, on
+`build/uc1/UC1/input/received-from-app`, so it and an in-Slicer run never run
+UC1 at once. Besides `imageRGB.bmp` and the three
 `output/rgb/*.txt` channel files it writes per-stage images into
 `output/<case>/`:
 

@@ -22,23 +22,28 @@ ones docs/development/uc2_local_build.md records:
 - The staged build is held with `.uc2-runner.lock` for the whole run, as
   `check-uc2.py` does. The lock records its owner, and UC2's program once it
   is started, each by process ID and creation time, so that `reclaimLock`
-  can tell a lock left by a killed run from one in use.
+  can tell a lock left by a killed run from one in use. The lock, the run's
+  end and `reclaimLock` are UC1's too (`SLIAFlowUc1Run`, SLIA-049).
 
 UC2 only reads the cube; nothing is written into its folder.
 """
 
 import hashlib
-import logging
-import os
-import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from .SLIAFlowCalibratedCube import CalibratedCubeError, reloadCalibratedCube
-from .SLIAFlowUc1Run import OwnedProcess, ProcessOutcome
+from .SLIAFlowUc1Run import (
+    BuildRun,
+    LockedBuild,
+    ProcessOutcome,
+    readLockRecord,
+    reclaimLock,
+    runningProcessCreationTime,
+    runningProcessesOf,
+)
 
 try:
     from slicer.i18n import tr as _
@@ -88,9 +93,6 @@ ERROR_MARKERS = (
 # UC2 reads three bands and wrote its map in about 0.3 s on 002-04, now
 # S-N-002-04 (SLIA-021).
 RUN_TIMEOUT_SEC = 30
-# How long `cancel` waits for a program that has ended to have its map read
-# and the lock released.
-FINISH_WAIT_SEC = 10.0
 PNG_COMPONENTS = 3
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -167,118 +169,16 @@ def readBvMapPng(path, lines: int, samples: int, decode=None) -> np.ndarray:
     return decodeBvMap(Path(path).read_bytes(), Path(path).name, lines, samples, decode)
 
 
-# ----------------------------------------------------------------------
-# Processes, by ID and creation time (Windows)
-#
-# A process ID can be given to another process once its owner has ended, so a
-# process is named by its ID and its creation time together.
-# ----------------------------------------------------------------------
-
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_STILL_ACTIVE = 259
+# The process helpers, the build lock and `reclaimLock` are shared with UC1, in
+# `SLIAFlowUc1Run` (SLIA-049); the UC2 process uses them from here.
+__all__ = ["readLockRecord", "reclaimLock", "runningProcessCreationTime", "runningProcessesOf"]
 
 
-def _kernel32():
-    import ctypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    return kernel32
-
-
-def runningProcessCreationTime(processId) -> int | None:
-    """The creation time of the running process of this ID (FILETIME ticks), or None.
-
-    None when no process of the ID runs, or when it cannot be asked; always
-    None outside Windows.
-    """
-    if os.name != "nt" or not processId:
-        return None
-    import ctypes
-
-    kernel32 = _kernel32()
-    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(processId))
-    if not handle:
-        return None
-    try:
-        code = ctypes.c_uint32()
-        if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
-            return None
-        if code.value != _STILL_ACTIVE:
-            return None
-        times = [ctypes.c_uint64() for _index in range(4)]
-        if not kernel32.GetProcessTimes(ctypes.c_void_p(handle),
-                                        *(ctypes.byref(value) for value in times)):
-            return None
-        return times[0].value
-    finally:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
-
-
-def processRuns(processId, creationTime) -> bool:
-    """Whether the process of this ID and creation time still runs."""
-    current = runningProcessCreationTime(processId)
-    return current is not None and current == int(creationTime)
-
-
-def runningProcessesOf(executable) -> list:
-    """The IDs of the running processes started from this program file (Windows)."""
-    if os.name != "nt":
-        return []
-    import ctypes
-
-    kernel32 = _kernel32()
-    target = os.path.normcase(os.path.abspath(str(executable)))
-    capacity = 4096
-    while True:
-        ids = (ctypes.c_uint32 * capacity)()
-        written = ctypes.c_uint32()
-        if not kernel32.K32EnumProcesses(ids, ctypes.sizeof(ids), ctypes.byref(written)):
-            raise OSError(ctypes.get_last_error(), "The running processes could not be listed.")
-        if written.value < ctypes.sizeof(ids):
-            break
-        capacity *= 2
-    found = []
-    for processId in ids[:written.value // ctypes.sizeof(ctypes.c_uint32)]:
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, processId)
-        if not handle:
-            continue
-        try:
-            buffer = ctypes.create_unicode_buffer(32768)
-            size = ctypes.c_uint32(len(buffer))
-            code = ctypes.c_uint32()
-            if (kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, buffer,
-                                                    ctypes.byref(size))
-                    and kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
-                    and code.value == _STILL_ACTIVE
-                    and os.path.normcase(buffer.value) == target):
-                found.append(int(processId))
-        finally:
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
-    return found
-
-
-def _lockRecord(**fields) -> bytes:
-    return "".join(f"{key}={value}\n" for key, value in fields.items()).encode("ascii")
-
-
-def readLockRecord(path) -> dict:
-    """The lock's fields, as written by `Uc2Build`. A lock of another writer has fewer."""
-    record = {}
-    for line in Path(path).read_text(encoding="ascii", errors="replace").splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            record[key.strip()] = value.strip()
-    return record
-
-
-class Uc2Build:
+class Uc2Build(LockedBuild):
     """The staged UC2 tree: the binary, its runtime, and the folder it writes into."""
 
-    def __init__(self, root) -> None:
-        self.root = Path(root)
-        # What the lock this object holds says of its owner.
-        self._lockOwner: dict = {}
+    LOCK_FILE_NAME = LOCK_FILE_NAME
+    PROGRAM_NAME = "UC2"
 
     @classmethod
     def forRepository(cls, repositoryRoot) -> "Uc2Build":
@@ -295,10 +195,6 @@ class Uc2Build:
     @property
     def runDirectory(self) -> Path:
         return self.root / RUN_DIRECTORY_NAME
-
-    @property
-    def lockPath(self) -> Path:
-        return self.root / LOCK_FILE_NAME
 
     def outputPath(self, cube) -> Path:
         return self.runDirectory / self.outputFileName(cube)
@@ -363,50 +259,15 @@ class Uc2Build:
                     "name."
                 ).format(path=path, length=len(path), limit=limit - 1))
 
-    def acquireLock(self) -> None:
-        """Hold the staged build for this run, or refuse. Never takes over a lock."""
-        self.root.mkdir(parents=True, exist_ok=True)
-        try:
-            descriptor = os.open(self.lockPath, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError as error:
-            raise Uc2RunError(_(
-                "{lock} exists, so another blood-vessel enhancement run holds {root}. Wait for it "
-                "to finish. If none is running, delete {lockName} and press Capture again."
-            ).format(lock=self.lockPath, root=self.root, lockName=LOCK_FILE_NAME)) from error
-        try:
-            try:
-                created = runningProcessCreationTime(os.getpid())
-                self._lockOwner = {"owner": os.getpid(), "ownerCreated": created or ""}
-                os.write(descriptor, _lockRecord(**self._lockOwner))
-            finally:
-                os.close(descriptor)
-        except OSError as error:
-            # This call created the file and nothing else will release it.
-            self.releaseLock()
-            raise Uc2RunError(_("The UC2 build lock {lock} could not be written: {error}").format(
-                lock=self.lockPath, error=error)) from error
+    def lockHeldError(self) -> Exception:
+        return Uc2RunError(_(
+            "{lock} exists, so another blood-vessel enhancement run holds {root}. Wait for it "
+            "to finish. If none is running, delete {lockName} and press Capture again."
+        ).format(lock=self.lockPath, root=self.root, lockName=LOCK_FILE_NAME))
 
-    def recordProgram(self, processId) -> None:
-        """Add UC2's program, once started, to the lock this object holds. Never creates it."""
-        created = runningProcessCreationTime(processId)
-        try:
-            with open(self.lockPath, "r+b") as stream:
-                stream.truncate()
-                stream.write(_lockRecord(**self._lockOwner, program=int(processId),
-                                         programCreated=created or ""))
-        except OSError:
-            logging.exception("SLIAFlow: UC2's process could not be added to %s", self.lockPath)
-
-    def stampLock(self) -> float:
-        """Stamp the held lock now and return the time as the freshness reference."""
-        os.utime(self.lockPath, None)
-        return self.lockPath.stat().st_mtime
-
-    def releaseLock(self) -> None:
-        try:
-            self.lockPath.unlink()
-        except OSError:
-            pass
+    def lockWriteError(self, error) -> Exception:
+        return Uc2RunError(_("The UC2 build lock {lock} could not be written: {error}").format(
+            lock=self.lockPath, error=error))
 
     def prepareOutput(self, cube) -> None:
         """Remove this cube's previous map, so only this run's can be read."""
@@ -415,67 +276,6 @@ class Uc2Build:
             self.outputPath(cube).unlink()
         except FileNotFoundError:
             pass
-
-
-def reclaimLock(build: Uc2Build, owners=None) -> tuple:
-    """Delete a lock left by a killed run, once nothing can still use the build: (done, why).
-
-    The lock is deleted only when all of these hold:
-
-    - `Uc2Build` wrote it, so it names its owner by process ID and creation
-      time; one written by a check script, or outside Windows, is left;
-    - with `owners`, a list of process IDs, its owner is one of them;
-    - neither its owner nor UC2's program recorded in it runs. A program
-      recorded without its creation time counts as running if any process
-      has its ID;
-    - no process runs from the build's `uc2_bvmap.exe`, which also covers a
-      program its owner was starting when it was killed, and never recorded;
-    - the lock has not changed since it was read.
-
-    True also when there is no lock.
-    """
-    path = build.lockPath
-    try:
-        before = path.read_bytes()
-    except FileNotFoundError:
-        return True, f"{path} does not exist: there is nothing to reclaim."
-    except OSError as error:
-        return False, f"{path} could not be read: {error}"
-    record = readLockRecord(path)
-    keep = f"Delete it by hand once no {EXECUTABLE_NAME} runs."
-    owner, ownerCreated = record.get("owner", ""), record.get("ownerCreated", "")
-    if os.name != "nt" or not owner.isdigit() or not ownerCreated.isdigit():
-        return False, (f"{path} does not name the process that holds it and when that process "
-                       f"started, so it is left. {keep}")
-    if owners is not None and int(owner) not in {int(value) for value in owners}:
-        return False, f"{path} is held by process {owner}, which is not one of {list(owners)}."
-    if processRuns(owner, ownerCreated):
-        return False, f"Process {owner}, which holds {path}, still runs."
-    program, programCreated = record.get("program", ""), record.get("programCreated", "")
-    if program.isdigit():
-        if programCreated.isdigit():
-            programRuns = processRuns(program, programCreated)
-        else:
-            programRuns = runningProcessCreationTime(program) is not None
-        if programRuns:
-            return False, f"UC2's program, process {program}, may still run, so {path} stays."
-    try:
-        running = runningProcessesOf(build.executablePath)
-    except OSError as error:
-        return False, f"The running processes could not be listed ({error}), so {path} stays."
-    if running:
-        return False, (f"{build.executablePath} still runs (process "
-                       f"{', '.join(map(str, running))}), so {path} stays.")
-    try:
-        if path.read_bytes() != before:
-            return False, f"{path} changed while it was checked; it is left."
-        path.unlink()
-    except FileNotFoundError:
-        return True, f"{path} was deleted meanwhile."
-    except OSError as error:
-        return False, f"{path} could not be deleted: {error}"
-    return True, (f"{path} was left by process {owner}, which has ended, and no UC2 runs: "
-                  "it is deleted.")
 
 
 def collectOutput(build: Uc2Build, cube, runStartTime: float, decode=None) -> tuple:
@@ -517,164 +317,51 @@ class Uc2RunResult:
     outputSha256: str | None = None
 
 
-class Uc2Run:
+class Uc2Run(BuildRun):
     """One UC2 run on the configured cube: checks, lock, process and output.
 
-    `start` raises Uc2RunError when the run is refused, and nothing is left
-    behind. Otherwise `onFinished` is called exactly once with a Uc2RunResult,
-    unless `cancel` ends the run first. The lock is released before
-    `onFinished` is called, and on `cancel` once the program has ended: if
-    `cancel` cannot confirm that, the lock stays and `lockKept` says so.
-
-    Whichever of `cancel` and the program's end comes first takes the run's
-    end. If the program has ended and its map is being read when `cancel` is
-    called, `cancel` waits until the lock is released (FINISH_WAIT_SEC at
-    most, or `lockKept` is set), and `onFinished` is still called.
-
-    `processType` starts the program: `OwnedProcess`, a Qt process, inside
-    Slicer; the UC2 process gives one without Qt (SLIA-048). It is called as
-    `OwnedProcess` is and has its `start`, `kill` and `running`. `decodePng`
+    As `SLIAFlowUc1Run.BuildRun`, which it shares with UC1's run. `decodePng`
     is as for readBvMapPng.
     """
 
+    LOG_LABEL = "uc2"
+
     def __init__(self, build: Uc2Build, cube, onFinished, *, processFactory=None,
-                 timeoutSec=RUN_TIMEOUT_SEC, processType=OwnedProcess, decodePng=None) -> None:
-        self.build = build
+                 timeoutSec=RUN_TIMEOUT_SEC, processType=None, decodePng=None) -> None:
+        super().__init__(build, onFinished, processFactory=processFactory,
+                         timeoutSec=timeoutSec, processType=processType)
         self.cube = cube
-        self._onFinished = onFinished
-        self._processFactory = processFactory
-        self._timeoutSec = timeoutSec
-        self._processType = processType
         self._decodePng = decodePng
-        self._process = None
-        self._lockHeld = False
-        self._runStartTime = None
-        self._startedAt = None
-        # Whichever of `cancel` and the program's end takes the process first
-        # handles the run's end. Taking it and marking the end as handled are
-        # one step, under this lock.
-        self._handoff = threading.Lock()
-        self._finishing = False
-        self._finishingThread = None
-        # Set once the program's end, taken by the callback, released the lock.
-        self._finished = threading.Event()
-        self.lockKept = False
 
-    @property
-    def running(self) -> bool:
-        return self._process is not None and self._process.running
-
-    def start(self) -> None:
+    def _assertRunnable(self) -> None:
         self.build.assertRunnable(self.cube)
-        self.build.acquireLock()
-        self._lockHeld = True
+
+    def _prepare(self) -> None:
+        self.build.prepareOutput(self.cube)
+
+    def _command(self) -> tuple:
+        return (str(self.build.executablePath), [self.build.argument(self.cube)],
+                str(self.build.runDirectory), None)
+
+    def _preparationError(self, error) -> Exception:
+        return Uc2RunError(_("The UC2 run on cube {cube} could not be prepared: {error}").format(
+            cube=self.cube.name, error=error))
+
+    def _collect(self, elapsed: float) -> tuple:
         try:
-            self.build.prepareOutput(self.cube)
-            self._runStartTime = self.build.stampLock()
-            self._startedAt = time.monotonic()
-            self._process = self._processType(
-                self._onProcessFinished,
-                processFactory=self._processFactory,
-                timeoutSec=self._timeoutSec,
-                logLabel="uc2",
-            )
-            self._process.start(
-                str(self.build.executablePath),
-                [self.build.argument(self.cube)],
-                str(self.build.runDirectory),
-            )
-            # A process type that knows the program's ID (not Qt's here) has
-            # it recorded in the lock, for reclaimLock.
-            # Under the hand-off lock, and only while the program's end has not
-            # been taken: that end releases the lock.
-            programId = getattr(self._process, "processId", None)
-            if programId:
-                with self._handoff:
-                    if self._process is not None:
-                        self.build.recordProgram(programId)
-        except OSError as error:
-            self._abandon()
-            raise Uc2RunError(_("The UC2 run on cube {cube} could not be prepared: {error}").format(
-                cube=self.cube.name, error=error)) from error
-        except Exception:
-            self._abandon()
-            raise
+            payload = collectOutput(self.build, self.cube, self._runStartTime, self._decodePng)
+        except Uc2RunError as error:
+            return None, str(error)
+        return payload, _("UC2 finished on cube {cube} in {seconds} s.").format(
+            cube=self.cube.name, seconds=f"{elapsed:.1f}")
 
-    def cancel(self) -> None:
-        """End the run: kill and wait, then release the lock; or wait for an end in hand."""
-        self._abandon()
+    def _uncheckedMessage(self, error) -> str:
+        return _("UC2 finished on cube {cube}, but its output could not be checked: "
+                 "{error}").format(cube=self.cube.name, error=error)
 
-    def _takeProcess(self, finishing: bool = False):
-        """Take the program, once. With `finishing`, its end is handled by this thread."""
-        with self._handoff:
-            process, self._process = self._process, None
-            if process is not None and finishing:
-                self._finishing = True
-                self._finishingThread = threading.get_ident()
-        return process
-
-    def _abandon(self) -> None:
-        process = self._takeProcess()
-        if process is None:
-            if self._finishing:
-                self._awaitFinish()
-            elif not self.lockKept:
-                # No program was started, or the run is over: nothing uses the build.
-                self._releaseLock()
-            return
-        process.kill()
-        if process.running:
-            # The program may still use the build: the lock is not released.
-            self.lockKept = True
-            logging.error("SLIAFlow: UC2 did not end when it was stopped; %s stays",
-                          self.build.lockPath)
-            return
-        self._releaseLock()
-
-    def _awaitFinish(self) -> None:
-        """Wait for the program's end, being handled, to read the map and release the lock."""
-        if self._finishingThread == threading.get_ident():
-            # Called from that end itself: waiting here would never end.
-            return
-        if not self._finished.wait(FINISH_WAIT_SEC):
-            self.lockKept = True
-            logging.error("SLIAFlow: UC2's map was still being read when the run was stopped; "
-                          "%s may stay", self.build.lockPath)
-
-    def _releaseLock(self) -> None:
-        if self._lockHeld:
-            self._lockHeld = False
-            self.build.releaseLock()
-
-    def _onProcessFinished(self, outcome: ProcessOutcome) -> None:
-        if self._takeProcess(finishing=True) is None:
-            return
-        elapsed = time.monotonic() - (self._startedAt or time.monotonic())
-        image = None
-        digest = None
-        try:
-            message = self._processFailure(outcome)
-            if message is None:
-                try:
-                    image, digest = collectOutput(self.build, self.cube, self._runStartTime,
-                                                  self._decodePng)
-                    message = _("UC2 finished on cube {cube} in {seconds} s.").format(
-                        cube=self.cube.name, seconds=f"{elapsed:.1f}")
-                except Uc2RunError as error:
-                    message = str(error)
-        except Exception as error:
-            # As in Uc1Run: an exception out of this callback is dropped by Qt,
-            # and the capture would never end. Report it as a failed run.
-            logging.exception("SLIAFlow: the UC2 output of cube %s could not be validated",
-                              self.cube.name)
-            image = None
-            digest = None
-            message = _("UC2 finished on cube {cube}, but its output could not be checked: "
-                        "{error}").format(cube=self.cube.name, error=error)
-        finally:
-            self._releaseLock()
-            self._finished.set()
-        self._onFinished(Uc2RunResult(
+    def _result(self, payload, message: str, outcome: ProcessOutcome, elapsed: float):
+        image, digest = payload if payload is not None else (None, None)
+        return Uc2RunResult(
             success=image is not None,
             cube=self.cube,
             message=message,
@@ -683,8 +370,8 @@ class Uc2Run:
             stdout=outcome.stdout,
             stderr=outcome.stderr,
             elapsedSec=elapsed,
-            outputSha256=digest if image is not None else None,
-        ))
+            outputSha256=digest,
+        )
 
     def _processFailure(self, outcome: ProcessOutcome) -> str | None:
         name = self.cube.name

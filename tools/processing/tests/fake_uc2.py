@@ -51,7 +51,7 @@ def readCube(folder: Path) -> numpy.ndarray:
 def runUc2Process(arguments) -> int:
     """The UC2 process, starting this file in place of UC2's program."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from stratum_processing import child_process, uc2
+    from stratum_processing import child_process, uc2, worker
 
     class FakeProgram(child_process.PopenProcess):
         def start(self, program, programArguments, workingDirectory, environment=None) -> None:
@@ -59,7 +59,7 @@ def runUc2Process(arguments) -> int:
                           workingDirectory, environment)
 
     if os.environ.get("FAKE_UC2_IGNORE_STDIN"):
-        uc2._watchStdin = lambda closed: None
+        worker._watchStdin = lambda closed: None
     return uc2.main(arguments, processType=FakeProgram)
 
 

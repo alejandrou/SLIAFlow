@@ -369,7 +369,7 @@
         <item row="5" column="1">
          <widget class="QComboBox" name="processingModeSelector">
           <property name="toolTip">
-           <string>Where UC1 and UC2 run. Inside Slicer: Capture runs them on the cube chosen under Cube source. Separate processes: the distributor sends each cube to the UC1 and UC2 processes, Slicer starts neither program and shows the last cube on HS Cube and UC2's map of it; HS Cube's port is then the distributor's, 18951. UC1 does not run as a separate process yet. It can be changed only while disconnected.</string>
+           <string>Where UC1 and UC2 run. Inside Slicer: Capture runs them on the cube chosen under Cube source. Separate processes: the distributor sends each cube to the UC1 and UC2 processes, Slicer starts neither program and shows the last cube on HS Cube with UC1's five images and UC2's map of it; HS Cube's port is then the distributor's, 18951. It can be changed only while disconnected.</string>
           </property>
           <property name="SlicerParameterName" stdset="0">
            <string>processingMode</string>
@@ -377,13 +377,33 @@
          </widget>
         </item>
         <item row="6" column="0">
+         <widget class="QLabel" name="uc1PortLabel">
+          <property name="text">
+           <string>UC1 port:</string>
+          </property>
+         </widget>
+        </item>
+        <item row="6" column="1">
+         <widget class="QSpinBox" name="uc1PortSpinBox">
+          <property name="toolTip">
+           <string>The port the UC1 process sends its status and five images on, on the host above; 18954 by default, 0 to leave it out. Used only with separate processes. It can be changed only while disconnected.</string>
+          </property>
+          <property name="maximum">
+           <number>65535</number>
+          </property>
+          <property name="SlicerParameterName" stdset="0">
+           <string>uc1Port</string>
+          </property>
+         </widget>
+        </item>
+        <item row="7" column="0">
          <widget class="QLabel" name="uc2PortLabel">
           <property name="text">
            <string>UC2 port:</string>
           </property>
          </widget>
         </item>
-        <item row="6" column="1">
+        <item row="7" column="1">
          <widget class="QSpinBox" name="uc2PortSpinBox">
           <property name="toolTip">
            <string>The port the UC2 process sends its status and maps on, on the host above; 18956 by default, 0 to leave it out. Used only with separate processes. It can be changed only while disconnected.</string>

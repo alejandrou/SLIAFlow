@@ -296,13 +296,15 @@ whose bands interleaved could be handed over as one cube.
 
 With **Processing** set to **Separate processes** (`SLIA-048`), the HS Cube
 socket also carries Slicer's `CaptureRequest` to the distributor and its
-`CaptureReply` back (contract section 9), and a **UC2** row reads the UC2
-process's port, 18956 by default, on the same host. Like HS Cube, that port is
-read by SLIAFlow's own reader thread, not by an OpenIGTLinkIF connector:
-OpenIGTLinkIF keeps one message per device name and keeps a metadata key that a
-later message leaves out, while a UC2 map must be read whole, in order, with
-the status before it (contract sections 2 and 11). The UC2 row has no connector
-in the scene, so OpenIGTLinkIF does not list it.
+`CaptureReply` back (contract section 9), and a **UC1** row and a **UC2** row
+read the UC1 process's port, 18954 by default, and the UC2 process's, 18956 by
+default, on the same host (`SLIA-049`, `SLIA-048`). Like HS Cube, those ports are
+read by SLIAFlow's own reader threads, one per port, not by OpenIGTLinkIF
+connectors: OpenIGTLinkIF keeps one message per device name and keeps a
+metadata key that a later message leaves out, while UC1's five images and UC2's
+map must be read whole, in order, with the status before them (contract
+sections 2 and 11). The UC1 and UC2 rows have no connector in the scene, so
+OpenIGTLinkIF does not list them.
 
 ## Regression gate
 

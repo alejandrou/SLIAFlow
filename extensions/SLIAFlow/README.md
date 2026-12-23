@@ -389,7 +389,7 @@ stand-in assumes about the real app.
   one, and the cube written for a run. A run cube still in use is removed when
   its capture ends.
 
-## Separate processes: UC2's map from its own process (SLIA-048)
+## Separate processes: UC1's and UC2's results from their own processes (SLIA-048, SLIA-049)
 
 `ADR-0008` runs UC1 and UC2 outside Slicer, fed by the HS cube distributor
 (`tools\processing\README.md`). Until `SLIA-050`, both ways of running stay,
@@ -399,6 +399,9 @@ chosen under **Connections**:
   `Separate processes`. It is saved with the module's settings and can be
   changed only while disconnected and with no capture running. Changing it
   clears the result and the map shown.
+- **UC1 port**: where the UC1 process serves its status and five images, on the
+  panel's one host; 18954 by default, 0 to leave it out. Used only with
+  separate processes.
 - **UC2 port**: where the UC2 process serves its status and maps, on the panel's
   one host; 18956 by default, 0 to leave it out. Used only with separate
   processes.
@@ -413,12 +416,17 @@ With **Separate processes**:
   for a status or a map that breaks the contract. Received counts the maps on
   this connection. The UC2 row has no OpenIGTLink connector: SLIAFlow reads the
   port itself, every message whole and in order with its own metadata.
+- A **UC1** row does the same for the UC1 process's port (`Waiting for UC1`,
+  `UC1 not running`, `Connected`, `Error`); Received counts its images. The UC1
+  and UC2 rows, readers and panels are independent: either process can be
+  stopped, fail or be missing without changing what the other's panel shows.
 - **Which map is shown.** A map is shown only with its own cube, the one whose
   distributor capture ID it carries. A new cube takes the previous map down. A
   map that arrives before its cube waits for it, the latest one only, and is
   shown when the cube arrives. A map of an earlier cube never replaces the
   current one. A map is checked before it is shown: RGB uint8, the size of its
-  cube, and the metadata of the contract's section 6. A map that fails the
+  cube, the metadata of the contract's section 6, and the origin and simulation
+  detail its cube was sent with. A map that fails the
   check does not replace the map shown: that map stays, marked as previous,
   and the line gives the reason until a map is shown or another cube arrives.
   So does one that passes but cannot be put in the scene; when several maps
@@ -436,19 +444,44 @@ With **Separate processes**:
   connection), no cube from the distributor, or a request still unanswered. The
   Status line gives the distributor's reply; a reply that does not come within
   5 s, or is lost to a disconnection, is reported as unknown.
-- **Tumour Delineation** stays empty and says that UC1 does not run as a
-  separate process yet (`SLIA-049`).
+- **Tumour Delineation** shows the UC1 process's result: its five images, with
+  the image selector, the provenance line and the result line as after an
+  in-Slicer run. A result is whole only with its `finished` status and its five
+  images of one run, in order, with `pca.bmp`, `svm.bmp`, `knn.bmp`,
+  `kmeans.bmp` and `imageRGB.bmp` at numbers 1 to 5; images received before a
+  cut, or before another status, are discarded, and images of two runs are
+  never joined, even of the same capture. It is then checked against the cube
+  on HS Cube (its capture ID, its size, RGB uint8, and the origin and simulation
+  detail the cube was sent with) before it replaces anything.
+  A result of the cube on HS Cube is shown as current. **Unlike the map**, a new
+  cube does not take the result down: it stays, under `PREVIOUS RESULT - not
+  from the current capture`, until a whole, checked result of the new cube
+  arrives. A result of an earlier cube never replaces the current one; one that
+  arrives before its cube waits for it, the latest only. A result that fails
+  the check, or cannot be put in the scene, changes nothing on screen, and the
+  result line says why; so does a failed run. Both mark the result shown as
+  previous: `PREVIOUS RESULT - a later run on this cube failed`, as it is still
+  of the cube on HS Cube. Under the result line, the panel says when UC1 is running on the
+  cube shown, why it failed or did not run on it, and, while connected, when
+  the link to UC1 is lost or not up.
+- The five output nodes carry `SLIAFlow.CaptureId` (the distributor's),
+  `SLIAFlow.RunId`, `SLIAFlow.WorkId`, `SLIAFlow.OutputFile`,
+  `SLIAFlow.DataOrigin` of the cube, which every image must declare,
+  `SLIAFlow.RecordedCase = received-from-app` and the detail
+  `real UC1 pipeline, ` followed by the cube's own detail.
 - The map node carries `SLIAFlow.CaptureId` (the distributor's), `SLIAFlow.RunId`,
-  `SLIAFlow.WorkId`, `SLIAFlow.OutputFile`, `SLIAFlow.DataOrigin` as the process
-  sent it, `SLIAFlow.RecordedCase = received-from-app`, the detail
+  `SLIAFlow.WorkId`, `SLIAFlow.OutputFile`, `SLIAFlow.DataOrigin` of the
+  cube, which the map must declare, `SLIAFlow.RecordedCase = received-from-app`, the detail
   `real UC2 blood-vessel enhancement, ` followed by the cube's own detail, and
   `SLIAFlow.Uc2Parameters`.
 - Disconnect, closing the scene, Reload and quitting remove the cube and the
-  map; on the next Connect the distributor and the UC2 process send the last
-  cube and its map again, and no new UC2 run takes place.
+  map; Disconnect keeps UC1's result, marked as previous, and the others remove
+  it. On the next Connect the distributor and the UC1 and UC2 processes send
+  the last cube and its results again, and no new run takes place.
 
 To run the separated session with the stand-in, then connect Slicer with
-Processing set to Separate processes, HS Cube port 18951 and UC2 port 18956:
+Processing set to Separate processes, HS Cube port 18951, UC1 port 18954 and UC2
+port 18956:
 
 ```powershell
 .\scripts\development\run-separated-session.ps1
