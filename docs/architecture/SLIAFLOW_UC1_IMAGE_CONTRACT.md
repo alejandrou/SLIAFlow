@@ -93,6 +93,35 @@ cube live or replayed a stored one. A cube from the stand-in, whose messages
 say `SLIAFlow.DataOrigin = simulated`, keeps `simulated`
 (`extensions/SLIAFlow/README.md`).
 
+## SLIA-049 outputs received from the UC1 process
+
+With **Processing** set to **Separate processes** (`ADR-0008`), the five images
+come from the UC1 process, which runs the same build with the same
+`SLIAFlowUc1Run` code, as `UC1Result` images after a `finished` status
+(`docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md`, sections 6 to 8): RGB
+uint8, top row first, numbered 1 to 5 in the order `pca.bmp`, `svm.bmp`,
+`knn.bmp`, `kmeans.bmp`, `imageRGB.bmp`, decoded by the process as SLIAFlow
+decodes the files. SLIAFlow puts them in the same five nodes, with:
+
+| Attribute | Value |
+| --- | --- |
+| `SLIAFlow.CaptureId` | the distributor's capture ID of the cube |
+| `SLIAFlow.RunId`, `SLIAFlow.WorkId` | the process's run and work IDs |
+| `SLIAFlow.RecordedCase` | `received-from-app` |
+| `SLIAFlow.DataOrigin` | the cube's, which every image must declare |
+| `SLIAFlow.SimulationDetail` | `real UC1 pipeline, ` followed by the cube's own detail |
+
+The five images must declare the same origin and simulation detail, and those
+the cube on HS Cube was sent with; otherwise the result is refused. The received
+cube's node keeps its sender's detail unchanged in
+`SLIAFlow.DeclaredSimulationDetail` for that comparison.
+
+A result is shown only with its own cube. When a new cube arrives, the result
+shown stays, with `PREVIOUS RESULT - not from the current capture`, until a
+whole result of that cube passes the checks. A failed run, or a refused result,
+of the cube shown also marks it previous, with `PREVIOUS RESULT - a later run on
+this cube failed` (`extensions/SLIAFlow/README.md`).
+
 This contract is for prototype visualization and developer verification only.
 It does not establish clinical validity, diagnostic meaning, or a safe use of
 private or identifiable medical data.

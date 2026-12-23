@@ -15,6 +15,7 @@ from .SLIAFlowConnections import (
     DEFAULT_EXPECTED_BANDS,
     DEFAULT_HOST,
     DEFAULT_PORTS,
+    DEFAULT_UC1_PORT,
     DEFAULT_UC2_PORT,
 )
 from .SLIAFlowUc1Run import OUTPUT_FILE_NAMES
@@ -127,4 +128,6 @@ class SLIAFlowParameterNode:
     liveSource: Annotated[str, Choice(list(LIVE_SOURCES)), Default(LIVE_SOURCE_CAMERA)]
     # SLIA-048.
     processingMode: Annotated[str, Choice(list(PROCESSING_MODES)), Default(PROCESSING_IN_SLICER)]
+    # SLIA-049.
+    uc1Port: Annotated[int, WithinRange(0, 65535), Default(DEFAULT_UC1_PORT)]
     uc2Port: Annotated[int, WithinRange(0, 65535), Default(DEFAULT_UC2_PORT)]

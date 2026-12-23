@@ -7,12 +7,15 @@ clinically validated.
 | File | What it is |
 | --- | --- |
 | `stratum_processing/distributor.py` | The HS cube distributor (`SLIA-047`) |
+| `stratum_processing/uc1.py` | The UC1 process (`SLIA-049`) |
 | `stratum_processing/uc2.py` | The UC2 process (`SLIA-048`) |
-| `stratum_processing/child_process.py` | Runs one program with a timeout, for the UC2 process |
+| `stratum_processing/worker.py` | What the UC1 and UC2 processes share: work root, queue, statuses, replay, stop, command line |
+| `stratum_processing/child_process.py` | Runs one program with a timeout, for the UC1 and UC2 processes |
 | `stratum_processing/links.py` | One consumer port: its own socket server, one client at a time |
 | `stratum_processing/protocol.py` | Ports, device names, keys and states of the processing contract, version 1.0 |
 | `stratum_processing/shared.py` | Loads SLIAFlow's non-Slicer modules and the simulators' transport in place |
 | `measure_distributor.py` | The full-size measurement of `SLIA-047` requirement 5 |
+| `check_uc1_process.py` | The end-to-end check of `SLIA-049` with the real UC1 build |
 | `check_uc2_process.py` | The end-to-end check of `SLIA-048` with the real UC2 build |
 | `tests/` | `unittest` tests, run by `tests/run_tests.py` |
 
@@ -63,16 +66,21 @@ To run it with the stand-in, or against the real app:
 .\scripts\development\run-separated-session.ps1 -RealApp -AppHost <app address>
 ```
 
-The script also starts the UC2 process, below, unless `-NoUc2` is given. It
-labels each process's lines, stops them all when one exits, and stops them all
-with Ctrl+C, UC2's own runs among them. The UC2 process is asked first: the
-script closes its standard input, which only the script holds, and waits up to
-`-Uc2StopSec` (20 s) for it to end its run and stop as on Ctrl+C. What still
-runs after that is killed, as the other processes are. If the UC2 process did
-not stop cleanly, the script then runs its `--reclaim-build-lock`, below, for
-the processes it started. `-DistributorArguments` passes options to the
-distributor, such as other ports; `-Uc2Command` gives the UC2 process's
-command and options, and the tests use both.
+The script also starts the UC1 and UC2 processes, below, after the
+distributor, unless `-NoUc1` or `-NoUc2` is given. It labels each process's
+lines, and stops them all with Ctrl+C, UC1's and UC2's own runs among them, or
+when the stand-in or the distributor exits. If UC1 or UC2 exits by itself, the
+session warns, reclaims the build lock its run left, and goes on with the other
+one. At the stop, the UC1 and UC2 processes are asked first: the
+script closes their standard input, which only the script holds, and waits up
+to `-Uc1StopSec` and `-Uc2StopSec` (20 s each) for each to end its run and stop
+as on Ctrl+C. One that still runs after its own time is killed then, with what
+it started, while the other keeps the rest of its time; the other processes
+are killed after both. For each of the two that did not stop cleanly, the script then runs its
+`--reclaim-build-lock`, below, for the processes it started.
+`-DistributorArguments` passes options to the distributor, such as other ports;
+`-Uc1Command` and `-Uc2Command` give the processes' commands and options, and
+the tests use them.
 
 ### Which bands make a cube
 
@@ -155,6 +163,64 @@ a computer with less free memory, lower the budget with `--byte-budget-mb`.
 A 10 s timeout cut a consumer that had stopped reading without cutting one that
 reads at the measured speed.
 
+## The UC1 process
+
+`ADR-0008` runs UC1's tumour classification outside Slicer (`SLIA-049`). The
+process is the one client of the distributor's UC1 port (18952), and serves its
+status and five images to Slicer on 18954. It runs the same staged build and
+the same `SLIAFlowUc1Run` code as Slicer's own run
+(`docs/development/uc1_local_build.md`), with the same lock,
+`build\uc1\UC1\.uc1-runner.lock`, so the two never run UC1 at once.
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe -m stratum_processing.uc1
+```
+
+Every line it prints starts with `[uc1]`; UC1's own output follows as
+`stratum.opt.intermediate.exe: ...`. The options are the UC2 process's, below,
+with `--build-root` (`build\uc1\UC1`), `--work-root` (`build\uc1-process`)
+and `--timeout` (UC1's run timeout, as in Slicer). What the UC2 process does
+with each cube, the queue, the replay to a late Slicer, the stop and the build
+lock (`--reclaim-build-lock`, `--lock-owner`) is shared code (`worker.py`), and
+holds for this process as written below for UC2. What differs:
+
+- The cube written under `build\uc1-process\received-from-app\` is described
+  as SLIAFlow describes a received cube (`SLIAFlowUc1Input`): a cube off IUMA's
+  LCTF grid is refused. Under the build lock, the run writes it mapped onto the
+  model's 93 bands to `build\uc1\UC1\input\received-from-app\raw.dat`, as an
+  in-Slicer run does for its cube, and refuses a cube larger than the size
+  measured on the build (`UC1_SIZE_LIMIT`, build `5bbcb0d0c09a48ab`).
+- A `Cuda Error` line fails the run, even with exit code 0, and no image is
+  sent; so does a missing image.
+- A finished run sends `finished`, then its five images, in this order and
+  numbered 1 to 5: `pca.bmp`, `svm.bmp`, `knn.bmp`, `kmeans.bmp`,
+  `imageRGB.bmp`, each a `UC1Result` image, RGB uint8, top row first, decoded
+  as Slicer decodes them. The process prints each image's SHA-256, that of the
+  bytes it was decoded from, read once under the build lock.
+- The mapped cube and UC1's output folder stay until the next run, as after
+  an in-Slicer run.
+
+`check_uc1_process.py` runs `Uc1Run` directly six times on `S-N-002-04`, as
+Capture does inside Slicer, then the stand-in, the distributor and the UC1
+process with the real build, each in its own process, and reads the result
+port as Slicer does. It exits 0 only if: `pca.bmp`, `svm.bmp` and `knn.bmp` have the
+SHA-256 recorded on 2026-10-07 in every run; `kmeans.bmp` and `imageRGB.bmp`
+are within the limit (twice the largest share of differing pixels among the
+ten pairs of the first five direct runs, never under 0.010 % and 0.002 %), and
+the sixth direct run is within it; UC1 ran once in the process, on the
+distributor's capture ID; its `raw.dat` equals the direct runs'; and the five
+images received equal the files it wrote, pixel for pixel, with the hashes it
+printed. It also prints the time from the stand-in's last band to the five
+images received, and fails if the stand-in never said it had sent every band,
+as that time is then missing. It needs the UC1 build, a free GPU and the capture in
+`input\`.
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe check_uc1_process.py
+```
+
 ## The UC2 process
 
 `ADR-0008` runs UC2's blood-vessel enhancement outside Slicer. The process is
@@ -188,8 +254,9 @@ once under the build lock. `--help` lists the options: other hosts and ports,
   Nothing is written in `input\`: a `--work-root` that resolves into it is
   refused before anything is written.
 - The work root has one owner. Before writing anything, the process takes an
-  operating-system lock on `.uc2-process.lock` in it, and a second UC2 process
-  given the same work root refuses to start, whatever its ports. Only the owner
+  operating-system lock on `.work-root.lock` in it, and a second process given
+  the same work root refuses to start, whatever its ports. The lock is one for
+  UC1 and UC2, as both write `received-from-app\` in their work root. Only the owner
   deletes the cube. Windows releases that lock when the process ends, however
   it ends; the empty file stays and means nothing on its own.
 - One run at a time, and one cube waiting. A newer cube takes the waiting place,
@@ -338,7 +405,12 @@ against a test sender, with free ports and the UC2 process as
 distributor in the middle of a slow fake run, which ends the session as Ctrl+C
 does: the UC2 process stops by itself, and in a second test, made to ignore
 its standard input, is killed and its lock reclaimed. Both then run UC2 again
-with no cleanup by hand. `test_distributor.py` runs the distributor in the test process against
+with no cleanup by hand. `test_uc1.py` does the same for the UC1 process, with
+`tests\fake_uc1.py` in place of `stratum.opt.intermediate.exe`, in a temporary
+build with an identity of the measured build: it writes five BMPs the test can
+predict from the cube, and can sleep, print a `Cuda Error` line or leave an
+image out on demand. Its `SessionStopTest` runs the session with `-NoUc2`.
+`test_distributor.py` runs the distributor in the test process against
 a raw sender or the stand-in, with consumers that read the wire through a
 parser of their own, on 127.0.0.1 only; one test drives a single consumer port
 with a client that reads and discards. Their cubes are small placeholder

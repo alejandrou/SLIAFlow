@@ -34,7 +34,7 @@ from unittest import mock
 import cv2
 import numpy
 
-from stratum_processing import child_process, protocol, uc2
+from stratum_processing import child_process, protocol, uc2, worker
 from stratum_processing.shared import workCube
 
 from . import support
@@ -455,7 +455,7 @@ class StopTest(Uc2TestCase):
         folder = self.workRoot / "received-from-app"
         try:
             with mock.patch.object(uc2.uc2Run.Uc2Run, "start", pausedStart), \
-                    mock.patch.object(uc2, "STOP_WAIT_SEC", 0.2):
+                    mock.patch.object(worker, "STOP_WAIT_SEC", 0.2):
                 process = self.startUc2()
                 self.sendCube(cubeValues(25))
                 self.assertTrue(atLaunch.wait(support.WAIT_SEC), "the run was not launched")
@@ -697,7 +697,7 @@ class SessionStopTest(Uc2TestCase):
         uc2Command = listed(str(Path("tests") / FAKE_UC2.name), "--uc2-process",
                             "--distributor-port", distributorUc2Port, "--result-port", 0,
                             "--build-root", self.buildRoot, "--work-root", self.workRoot)
-        command = (f"& {listed(SESSION_SCRIPT)} -RealApp -AppPort {self.sender.port} "
+        command = (f"& {listed(SESSION_SCRIPT)} -RealApp -AppPort {self.sender.port} -NoUc1 "
                    f"-Uc2StopSec 3 -DistributorArguments {distributorArguments} "
                    f"-Uc2Command {uc2Command}; exit $LASTEXITCODE")
         environment = dict(os.environ, FAKE_UC2_MODE="sleep", FAKE_UC2_SLEEP="120",

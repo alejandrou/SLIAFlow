@@ -41,6 +41,7 @@ from .SLIAFlowParameterNode import (
     uc1ResultDetail,
     uc2ResultDetail,
 )
+from .SLIAFlowResults import provenanceText
 from .SLIAFlowUc1Input import LCTF_WAVELENGTHS_NM, Uc1Input, describeUc1Input
 from .SLIAFlowUc1Run import (
     OUTPUT_FILE_NAMES,
@@ -114,6 +115,10 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
     # be matched to the distributor's and to the messages about it (contract
     # section 4).
     DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE = "SLIAFlow.DistributorCaptureId"
+    # SLIA-049: the simulation detail as the cube's sender declared it, absent
+    # when it declared none. SIMULATION_DETAIL_ATTRIBUTE adds the reception to
+    # it, so a result's own detail cannot be compared with that one.
+    DECLARED_DETAIL_ATTRIBUTE = "SLIAFlow.DeclaredSimulationDetail"
     RECEIVED_RUN_RELATIVE_PATH = Path("workspace") / "received-cube"
     # Written when no wavelengths are sent: a 109-band cube is taken to be on
     # IUMA's LCTF grid (ADR-0004 context), and nothing else is assumed.
@@ -766,7 +771,94 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
             images[fileName] = np.ascontiguousarray(image[np.newaxis, ...])
 
         origin, cubeDetail = provenance or (SIMULATED_ORIGIN, None)
-        detail = uc1ResultDetail(case.name, cubeDetail)
+        return cls._replaceOutputs(images, {
+            DATA_ORIGIN_ATTRIBUTE: origin,
+            RECORDED_CASE_ATTRIBUTE: case.name,
+            SIMULATION_DETAIL_ATTRIBUTE: uc1ResultDetail(case.name, cubeDetail),
+            CAPTURE_ID_ATTRIBUTE: captureId,
+        })
+
+    @classmethod
+    def acceptReceivedUc1Result(cls, outcome, cubeNode) -> dict:
+        """Put UC1's five images, received from the UC1 process, into the output nodes (SLIA-049).
+
+        `outcome` is a whole, checked WorkerOutcome (SLIAFlowResults) and
+        `cubeNode` the received cube it is about: the images must have its
+        capture ID, its size and its provenance. The nodes keep the run and work
+        IDs they came with, and name the cube as the cube node does. As with
+        acceptOutputs, the previous result is replaced only once all five nodes
+        are complete.
+        """
+        refusal = cls.receivedUc1ResultRefusal(outcome, cubeNode)
+        if refusal is not None:
+            raise ValueError(refusal)
+        images = {image.outputFile: np.ascontiguousarray(np.asarray(image.pixels)[np.newaxis, ...])
+                  for image in outcome.images}
+        cubeDetail = cubeNode.GetAttribute(SIMULATION_DETAIL_ATTRIBUTE)
+        return cls._replaceOutputs(images, {
+            DATA_ORIGIN_ATTRIBUTE: cubeNode.GetAttribute(DATA_ORIGIN_ATTRIBUTE),
+            RECORDED_CASE_ATTRIBUTE: RECEIVED_CUBE_NAME,
+            SIMULATION_DETAIL_ATTRIBUTE: uc1ResultDetail(RECEIVED_CUBE_NAME, cubeDetail),
+            CAPTURE_ID_ATTRIBUTE: outcome.captureId,
+            RUN_ID_ATTRIBUTE: outcome.runId,
+            WORK_ID_ATTRIBUTE: outcome.workId,
+        })
+
+    @classmethod
+    def _receivedProvenanceRefusal(cls, outcome, cubeNode) -> str | None:
+        """Why the images of `outcome` are not of the source of `cubeNode`, or None.
+
+        UC1 and UC2 pass on the cube's origin and simulation detail unchanged
+        (contract section 14). Every image is checked, not only the first: one
+        mislabelled image is enough to show simulated data as received, or the
+        reverse.
+        """
+        origin = cubeNode.GetAttribute(DATA_ORIGIN_ATTRIBUTE)
+        detail = cubeNode.GetAttribute(cls.DECLARED_DETAIL_ATTRIBUTE)
+        for image in outcome.images:
+            if (image.dataOrigin, image.simulationDetail or None) != (origin, detail):
+                return _("{file} of run {run} does not have the provenance of the cube on HS "
+                         "Cube: it says {declared}, the cube {cube}.").format(
+                    file=image.outputFile, run=outcome.runId,
+                    declared=provenanceText(image.dataOrigin, image.simulationDetail),
+                    cube=provenanceText(origin, detail))
+        return None
+
+    @classmethod
+    def receivedUc1ResultRefusal(cls, outcome, cubeNode) -> str | None:
+        """Why UC1's received result cannot be shown with `cubeNode`, or None (SLIA-049).
+
+        Asked before the result replaces the one shown, so a result that does
+        not fit never removes a good one.
+        """
+        if cubeNode is None or cubeNode.GetImageData() is None:
+            return _("There is no cube on HS Cube for the UC1 result of capture {result}.").format(
+                result=outcome.captureId)
+        cubeCaptureId = cubeNode.GetAttribute(cls.DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE)
+        if outcome.captureId != cubeCaptureId:
+            return _("The UC1 result is of capture {result}, not of the cube on HS Cube, "
+                     "{cube}.").format(result=outcome.captureId, cube=cubeCaptureId)
+        files = tuple(image.outputFile for image in outcome.images)
+        if files != tuple(OUTPUT_FILE_NAMES):
+            return _("UC1 sent {files}, not {expected} in that order.").format(
+                files=", ".join(files) or _("no image"), expected=", ".join(OUTPUT_FILE_NAMES))
+        refusal = cls._receivedProvenanceRefusal(outcome, cubeNode)
+        if refusal is not None:
+            return refusal
+        samples, lines, _bands = cubeNode.GetImageData().GetDimensions()
+        expectedShape = (lines, samples, cls.OUTPUT_COMPONENTS)
+        for image in outcome.images:
+            pixels = np.asarray(image.pixels)
+            if pixels.dtype != np.uint8 or pixels.shape != expectedShape:
+                return _("{file} of run {run} is {shape} {dtype}, not {expected} uint8: it does "
+                         "not fit the cube on HS Cube.").format(
+                    file=image.outputFile, run=outcome.runId, shape=pixels.shape,
+                    dtype=pixels.dtype, expected=expectedShape)
+        return None
+
+    @classmethod
+    def _replaceOutputs(cls, images: dict, attributes: dict) -> dict:
+        """Five new output nodes with these attributes; the previous ones go once all are complete."""
         nodes = {}
         try:
             for fileName, values in images.items():
@@ -777,10 +869,8 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
                 slicer.util.updateVolumeFromArray(node, values)
                 cls._applyLiveVolumeGeometry(node)
                 node.SetAttribute(OUTPUT_FILE_ATTRIBUTE, fileName)
-                node.SetAttribute(DATA_ORIGIN_ATTRIBUTE, origin)
-                node.SetAttribute(RECORDED_CASE_ATTRIBUTE, case.name)
-                node.SetAttribute(SIMULATION_DETAIL_ATTRIBUTE, detail)
-                node.SetAttribute(CAPTURE_ID_ATTRIBUTE, captureId)
+                for name, value in attributes.items():
+                    node.SetAttribute(name, value)
                 if node.GetDisplayNode() is None:
                     node.CreateDefaultDisplayNodes()
                 displayNode = node.GetDisplayNode()
@@ -1131,6 +1221,8 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
             node.SetAttribute(DATA_ORIGIN_ATTRIBUTE, origin)
             node.SetAttribute(RECORDED_CASE_ATTRIBUTE, RECEIVED_CUBE_NAME)
             node.SetAttribute(SIMULATION_DETAIL_ATTRIBUTE, detail)
+            if cube.simulationDetail:
+                node.SetAttribute(cls.DECLARED_DETAIL_ATTRIBUTE, cube.simulationDetail)
             # The distributor's capture ID names the cube (SLIA-047, contract
             # section 4). From the app directly, the cube is its own reception.
             # A Capture then gives the cube its run's ID; the distributor's
@@ -1260,8 +1352,8 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
 
         `outcome` is a whole, checked WorkerOutcome (SLIAFlowResults) and
         `cubeNode` the received cube it is about: the map must have its capture
-        ID and its size. The node keeps the run and work IDs it came with, and
-        names the cube as the cube node does.
+        ID, its size and its provenance. The node keeps the run and work IDs it
+        came with, and names the cube as the cube node does.
         """
         refusal = cls.receivedVascularMapRefusal(outcome, cubeNode)
         if refusal is not None:
@@ -1272,7 +1364,7 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         cubeDetail = cubeNode.GetAttribute(SIMULATION_DETAIL_ATTRIBUTE)
         return cls._replaceVascularMap(image, result.outputFile, {
             OUTPUT_FILE_ATTRIBUTE: result.outputFile,
-            DATA_ORIGIN_ATTRIBUTE: result.dataOrigin,
+            DATA_ORIGIN_ATTRIBUTE: cubeNode.GetAttribute(DATA_ORIGIN_ATTRIBUTE),
             RECORDED_CASE_ATTRIBUTE: RECEIVED_CUBE_NAME,
             SIMULATION_DETAIL_ATTRIBUTE: uc2ResultDetail(RECEIVED_CUBE_NAME, cubeDetail),
             UC2_PARAMETERS_ATTRIBUTE: uc2ParametersText(),
@@ -1298,6 +1390,9 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         if len(outcome.images) != 1:
             return _("UC2 sent {count} images, not its one map.").format(
                 count=len(outcome.images))
+        refusal = cls._receivedProvenanceRefusal(outcome, cubeNode)
+        if refusal is not None:
+            return refusal
         samples, lines, _bands = cubeNode.GetImageData().GetDimensions()
         try:
             cls._checkedVascularMap(outcome.images[0].pixels, lines, samples)

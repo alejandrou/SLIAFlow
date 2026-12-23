@@ -21,8 +21,10 @@ the hard way, restated here because a Slicer module cannot import that tooling:
   both are checked before the run and the marker is read off both streams.
 - A short or missing model file is not a crash: `fread` returns less and the
   classifier runs on whatever was in the buffer. Model file sizes are checked.
-- The standalone Python runner uses the same staged build, so the build is held
-  with the same `.uc1-runner.lock` for the whole run.
+- The check scripts use the same staged build, so the build is held with the
+  same `.uc1-runner.lock` for the whole run. The lock records its owner, and
+  UC1's program once it is started, each by process ID and creation time, so
+  that `reclaimLock` can tell a lock left by a killed run from one in use.
 - UC1 checks almost none of its GPU calls. Patch 0004 makes it print
   `Cuda Error` and exit 1 after one failed; the line fails the run on either
   stream, whatever the exit code. Out of GPU memory is the failure measured,
@@ -32,17 +34,23 @@ the hard way, restated here because a Slicer module cannot import that tooling:
   of the staged executable and parameters.txt and the UUID of the GPU it was
   checked on: a staged file that differs is refused, and UC1 is started with
   that GPU alone visible (`CUDA_VISIBLE_DEVICES`).
+
+The end of a run, the build lock and the processes it names are shared with
+`SLIAFlowUc2Run` (`BuildRun`, `LockedBuild`, `reclaimLock`). The UC1 and UC2
+processes outside Slicer (ADR-0008, tools/processing) run the same code, with a
+process type that needs no Qt (SLIA-048, SLIA-049).
 """
 
 import hashlib
 import logging
 import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .SLIAFlowBmpReader import BmpFormatError, readUc1Bmp
+from .SLIAFlowBmpReader import BmpFormatError, decodeUc1Bmp
 from .SLIAFlowCalibratedCube import CalibratedCubeError
 from .SLIAFlowUc1Input import (
     INPUT_DATA_FILE_NAME,
@@ -128,6 +136,9 @@ UC1_SIZE_LIMIT = Uc1SizeLimit(
 # took 2.7 s at SLIA-033, including process start and CUDA setup.
 RUN_TIMEOUT_SEC = 60
 KILL_WAIT_MS = 5000
+# How long `cancel` waits for a program that has ended to have its output read
+# and the lock released (SLIA-048).
+FINISH_WAIT_SEC = 10.0
 
 # Byte sizes of the staged model for UC1_MODEL_BAND_COUNT bands and six binary
 # classifiers (uc1_runner.MODEL_FILE_SIZES): float32 throughout, except
@@ -225,11 +236,263 @@ def assertUc1SizeFits(build, name: str, samples: int, lines: int) -> None:
                  limit=f"{limit.maxPixels:,}", measured=limit.measured))
 
 
-class Uc1Build:
-    """The staged UC1 tree, laid out the way the binary's relative paths require."""
+# ----------------------------------------------------------------------
+# Processes, by ID and creation time (Windows)
+#
+# A process ID can be given to another process once its owner has ended, so a
+# process is named by its ID and its creation time together (SLIA-048).
+# ----------------------------------------------------------------------
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+def _kernel32():
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    return kernel32
+
+
+def runningProcessCreationTime(processId) -> int | None:
+    """The creation time of the running process of this ID (FILETIME ticks), or None.
+
+    None when no process of the ID runs, or when it cannot be asked; always
+    None outside Windows.
+    """
+    if os.name != "nt" or not processId:
+        return None
+    import ctypes
+
+    kernel32 = _kernel32()
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(processId))
+    if not handle:
+        return None
+    try:
+        code = ctypes.c_uint32()
+        if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+            return None
+        if code.value != _STILL_ACTIVE:
+            return None
+        times = [ctypes.c_uint64() for _index in range(4)]
+        if not kernel32.GetProcessTimes(ctypes.c_void_p(handle),
+                                        *(ctypes.byref(value) for value in times)):
+            return None
+        return times[0].value
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def processRuns(processId, creationTime) -> bool:
+    """Whether the process of this ID and creation time still runs."""
+    current = runningProcessCreationTime(processId)
+    return current is not None and current == int(creationTime)
+
+
+def runningProcessesOf(executable) -> list:
+    """The IDs of the running processes started from this program file (Windows)."""
+    if os.name != "nt":
+        return []
+    import ctypes
+
+    kernel32 = _kernel32()
+    target = os.path.normcase(os.path.abspath(str(executable)))
+    capacity = 4096
+    while True:
+        ids = (ctypes.c_uint32 * capacity)()
+        written = ctypes.c_uint32()
+        if not kernel32.K32EnumProcesses(ids, ctypes.sizeof(ids), ctypes.byref(written)):
+            raise OSError(ctypes.get_last_error(), "The running processes could not be listed.")
+        if written.value < ctypes.sizeof(ids):
+            break
+        capacity *= 2
+    found = []
+    for processId in ids[:written.value // ctypes.sizeof(ctypes.c_uint32)]:
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, processId)
+        if not handle:
+            continue
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = ctypes.c_uint32(len(buffer))
+            code = ctypes.c_uint32()
+            if (kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, buffer,
+                                                    ctypes.byref(size))
+                    and kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+                    and code.value == _STILL_ACTIVE
+                    and os.path.normcase(buffer.value) == target):
+                found.append(int(processId))
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    return found
+
+
+def _lockRecord(**fields) -> bytes:
+    return "".join(f"{key}={value}\n" for key, value in fields.items()).encode("ascii")
+
+
+def readLockRecord(path) -> dict:
+    """The lock's fields, as written by `LockedBuild`. A lock of another writer has fewer."""
+    record = {}
+    for line in Path(path).read_text(encoding="ascii", errors="replace").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            record[key.strip()] = value.strip()
+    return record
+
+
+class LockedBuild:
+    """A staged build that one run at a time holds, through a lock file in its root.
+
+    The lock records its owner (this process) and, once started, the
+    algorithm's program, each by process ID and creation time. A subclass
+    gives `LOCK_FILE_NAME`, `PROGRAM_NAME`, `executablePath` and the errors it
+    refuses with.
+    """
+
+    LOCK_FILE_NAME = ""
+    # The algorithm, as messages name it: "UC1", "UC2".
+    PROGRAM_NAME = ""
 
     def __init__(self, root) -> None:
         self.root = Path(root)
+        # What the lock this object holds says of its owner.
+        self._lockOwner: dict = {}
+
+    @property
+    def lockPath(self) -> Path:
+        return self.root / self.LOCK_FILE_NAME
+
+    @property
+    def executablePath(self) -> Path:
+        raise NotImplementedError
+
+    def lockHeldError(self) -> Exception:
+        """The refusal when another run holds the lock."""
+        raise NotImplementedError
+
+    def lockWriteError(self, error) -> Exception:
+        """The refusal when the lock could not be written."""
+        raise NotImplementedError
+
+    def acquireLock(self) -> None:
+        """Hold the staged build for this run, or refuse. Never takes over a lock."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            descriptor = os.open(self.lockPath, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError as error:
+            raise self.lockHeldError() from error
+        try:
+            try:
+                created = runningProcessCreationTime(os.getpid())
+                self._lockOwner = {"owner": os.getpid(), "ownerCreated": created or ""}
+                os.write(descriptor, _lockRecord(**self._lockOwner))
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            # The file exists but this run never became its holder: the caller
+            # sets its lock as held only once acquireLock returns, so nothing
+            # would release it and every later run would refuse against a lock
+            # no run is behind. Remove what this call created before refusing.
+            # This is not the stale-lock case, which `reclaimLock` handles: here
+            # the holder is known and is this process.
+            self.releaseLock()
+            raise self.lockWriteError(error) from error
+
+    def recordProgram(self, processId) -> None:
+        """Add the program, once started, to the lock this object holds. Never creates it."""
+        created = runningProcessCreationTime(processId)
+        try:
+            with open(self.lockPath, "r+b") as stream:
+                stream.truncate()
+                stream.write(_lockRecord(**self._lockOwner, program=int(processId),
+                                         programCreated=created or ""))
+        except OSError:
+            logging.exception("SLIAFlow: %s's process could not be added to %s",
+                              self.PROGRAM_NAME, self.lockPath)
+
+    def stampLock(self) -> float:
+        """Stamp the held lock now and return the time as the freshness reference.
+
+        Same clock and same volume as the outputs.
+        """
+        os.utime(self.lockPath, None)
+        return self.lockPath.stat().st_mtime
+
+    def releaseLock(self) -> None:
+        try:
+            self.lockPath.unlink()
+        except OSError:
+            pass
+
+
+def reclaimLock(build: LockedBuild, owners=None) -> tuple:
+    """Delete a lock left by a killed run, once nothing can still use the build: (done, why).
+
+    The lock is deleted only when all of these hold:
+
+    - `LockedBuild` wrote it, so it names its owner by process ID and creation
+      time; one written by a check script, or outside Windows, is left;
+    - with `owners`, a list of process IDs, its owner is one of them;
+    - neither its owner nor the program recorded in it runs. A program
+      recorded without its creation time counts as running if any process
+      has its ID;
+    - no process runs from the build's executable, which also covers a
+      program its owner was starting when it was killed, and never recorded;
+    - the lock has not changed since it was read.
+
+    True also when there is no lock.
+    """
+    path = build.lockPath
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        return True, f"{path} does not exist: there is nothing to reclaim."
+    except OSError as error:
+        return False, f"{path} could not be read: {error}"
+    record = readLockRecord(path)
+    keep = f"Delete it by hand once no {build.executablePath.name} runs."
+    owner, ownerCreated = record.get("owner", ""), record.get("ownerCreated", "")
+    if os.name != "nt" or not owner.isdigit() or not ownerCreated.isdigit():
+        return False, (f"{path} does not name the process that holds it and when that process "
+                       f"started, so it is left. {keep}")
+    if owners is not None and int(owner) not in {int(value) for value in owners}:
+        return False, f"{path} is held by process {owner}, which is not one of {list(owners)}."
+    if processRuns(owner, ownerCreated):
+        return False, f"Process {owner}, which holds {path}, still runs."
+    program, programCreated = record.get("program", ""), record.get("programCreated", "")
+    if program.isdigit():
+        if programCreated.isdigit():
+            programRuns = processRuns(program, programCreated)
+        else:
+            programRuns = runningProcessCreationTime(program) is not None
+        if programRuns:
+            return False, (f"{build.PROGRAM_NAME}'s program, process {program}, may still run, "
+                           f"so {path} stays.")
+    try:
+        running = runningProcessesOf(build.executablePath)
+    except OSError as error:
+        return False, f"The running processes could not be listed ({error}), so {path} stays."
+    if running:
+        return False, (f"{build.executablePath} still runs (process "
+                       f"{', '.join(map(str, running))}), so {path} stays.")
+    try:
+        if path.read_bytes() != before:
+            return False, f"{path} changed while it was checked; it is left."
+        path.unlink()
+    except FileNotFoundError:
+        return True, f"{path} was deleted meanwhile."
+    except OSError as error:
+        return False, f"{path} could not be deleted: {error}"
+    return True, (f"{path} was left by process {owner}, which has ended, and no "
+                  f"{build.PROGRAM_NAME} runs: it is deleted.")
+
+
+class Uc1Build(LockedBuild):
+    """The staged UC1 tree, laid out the way the binary's relative paths require."""
+
+    LOCK_FILE_NAME = LOCK_FILE_NAME
+    PROGRAM_NAME = "UC1"
 
     @classmethod
     def forRepository(cls, repositoryRoot) -> "Uc1Build":
@@ -254,10 +517,6 @@ class Uc1Build:
     @property
     def rgbOutputDirectory(self) -> Path:
         return self.outputDirectory / RGB_DIRECTORY_NAME
-
-    @property
-    def lockPath(self) -> Path:
-        return self.root / LOCK_FILE_NAME
 
     @property
     def inputDirectory(self) -> Path:
@@ -381,46 +640,16 @@ class Uc1Build:
         # changed one is a build problem, and the cube is still shown.
         self.assertMatchesIdentity()
 
-    def acquireLock(self) -> None:
-        """Hold the staged build for this run, or refuse. Never takes over a lock."""
-        self.root.mkdir(parents=True, exist_ok=True)
-        try:
-            descriptor = os.open(self.lockPath, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError as error:
-            raise Uc1RunError(_(
-                "{lock} exists, so another UC1 run holds {root}. Wait for it to finish. If no UC1 "
-                "run is active, delete {lockName} and press Capture again."
-            ).format(lock=self.lockPath, root=self.root, lockName=LOCK_FILE_NAME)) from error
-        try:
-            try:
-                os.write(descriptor, f"{os.getpid()}\n".encode("ascii"))
-            finally:
-                os.close(descriptor)
-        except OSError as error:
-            # The file exists but this run never became its holder: the caller
-            # sets _lockHeld only once acquireLock returns, so nothing would
-            # release it and every later Capture would refuse against a lock
-            # no run is behind. Remove what this call created before refusing.
-            # This is not the stale-lock case, which is deliberately left for
-            # the operator: here the holder is known and is this process.
-            self.releaseLock()
-            raise Uc1RunError(_(
-                "The UC1 build lock {lock} could not be written: {error}"
-            ).format(lock=self.lockPath, error=error)) from error
+    def lockHeldError(self) -> Exception:
+        return Uc1RunError(_(
+            "{lock} exists, so another UC1 run holds {root}. Wait for it to finish. If no UC1 "
+            "run is active, delete {lockName} and press Capture again."
+        ).format(lock=self.lockPath, root=self.root, lockName=LOCK_FILE_NAME))
 
-    def stampLock(self) -> float:
-        """Stamp the held lock now and return the time as the freshness reference.
-
-        Same clock and same volume as the outputs, as in uc1_runner.py.
-        """
-        os.utime(self.lockPath, None)
-        return self.lockPath.stat().st_mtime
-
-    def releaseLock(self) -> None:
-        try:
-            self.lockPath.unlink()
-        except OSError:
-            pass
+    def lockWriteError(self, error) -> Exception:
+        return Uc1RunError(_(
+            "The UC1 build lock {lock} could not be written: {error}"
+        ).format(lock=self.lockPath, error=error))
 
     def prepareOutputs(self, case) -> None:
         """Remove this case's previous outputs and the shared channel files."""
@@ -450,11 +679,13 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def collectOutputs(build: Uc1Build, case, runStartTime: float) -> dict:
+def collectOutputs(build: Uc1Build, case, runStartTime: float, hashes: dict | None = None) -> dict:
     """Read all five outputs of one run, or refuse the run as a whole.
 
     Returned in OUTPUT_FILE_NAMES order as (lines, samples, 3) uint8 RGB arrays,
-    top row first.
+    top row first. Each file is read once; with `hashes`, the SHA-256 of the
+    bytes decoded, upper case, is put in it under the file's name (SLIA-049).
+    Called with the build lock held, so no other run replaces a file in between.
     """
     outputs = {}
     outputDirectory = build.caseOutputDirectory(case.name)
@@ -471,13 +702,16 @@ def collectOutputs(build: Uc1Build, case, runStartTime: float) -> dict:
                 "started, so it belongs to an earlier run."
             ).format(file=fileName, case=case.name, seconds=f"{runStartTime - modifiedTime:.1f}"))
         try:
-            outputs[fileName] = readUc1Bmp(path, case.samples, case.lines)
+            data = path.read_bytes()
+            outputs[fileName] = decodeUc1Bmp(data, case.samples, case.lines)
         except (BmpFormatError, OSError) as error:
             # The reader's own detail names header fields and byte counts; it
             # is kept as written, inside a translated sentence.
             raise Uc1RunError(_("{file} for cube {case} is not a valid UC1 image: {error}").format(
                 file=fileName, case=case.name, error=error
             )) from error
+        if hashes is not None:
+            hashes[fileName] = hashlib.sha256(data).hexdigest().upper()
     return outputs
 
 
@@ -648,124 +882,262 @@ class Uc1RunResult:
     stdout: str
     stderr: str
     elapsedSec: float
+    # The SHA-256 of each image's bytes as decoded, upper case, by file name.
+    outputSha256: dict | None = None
 
 
-class Uc1Run:
-    """One UC1 run on the configured cube: input, checks, lock, process and outputs.
+class BuildRun:
+    """One run of a staged build: checks, lock, program and output, ended once (SLIA-048).
 
-    `start` raises Uc1RunError when the run is refused, and nothing is left
-    behind. Otherwise `onFinished` is called exactly once with a Uc1RunResult,
-    unless `cancel` ends the run first. The lock is released before
-    `onFinished` is called and on `cancel`.
+    `start` raises the build's error when the run is refused, and nothing is
+    left behind. Otherwise `onFinished` is called exactly once with the run's
+    result, unless `cancel` ends the run first. The lock is released before
+    `onFinished` is called, and on `cancel` once the program has ended: if
+    `cancel` cannot confirm that, the lock stays and `lockKept` says so.
+
+    Whichever of `cancel` and the program's end comes first takes the run's
+    end. If the program has ended and its output is being read when `cancel`
+    is called, `cancel` waits until the lock is released (FINISH_WAIT_SEC at
+    most, or `lockKept` is set), and `onFinished` is still called.
+
+    `processType` starts the program: `OwnedProcess`, a Qt process, inside
+    Slicer; the processes of ADR-0008 give one without Qt. It is called as
+    `OwnedProcess` is and has its `start`, `kill` and `running`. One that has
+    `processId` has the program recorded in the build lock, for `reclaimLock`.
+
+    A subclass says how one run is checked, prepared, started and read:
+    `_assertRunnable`, `_prepare`, `_command`, `_collect` and `_result`, with
+    its messages.
     """
 
-    STAGE_RUNNING = "running"
-    STAGE_VALIDATING = "validating"
+    LOG_LABEL = ""
 
-    def __init__(self, build: Uc1Build, case, onFinished, *, processFactory=None,
-                 timeoutSec=RUN_TIMEOUT_SEC, onStage=None) -> None:
+    def __init__(self, build: LockedBuild, onFinished, *, processFactory=None, timeoutSec,
+                 processType=None) -> None:
         self.build = build
-        self.case = case
         self._onFinished = onFinished
-        self._onStage = onStage
         self._processFactory = processFactory
         self._timeoutSec = timeoutSec
+        self._processType = processType or OwnedProcess
         self._process = None
         self._lockHeld = False
         self._runStartTime = None
         self._startedAt = None
+        # Whichever of `cancel` and the program's end takes the process first
+        # handles the run's end. Taking it and marking the end as handled are
+        # one step, under this lock.
+        self._handoff = threading.Lock()
+        self._finishing = False
+        self._finishingThread = None
+        # Set once the program's end, taken by the callback, released the lock.
+        self._finished = threading.Event()
+        self.lockKept = False
 
     @property
     def running(self) -> bool:
         return self._process is not None and self._process.running
 
+    # --- What a subclass gives ---------------------------------------------
+
+    def _assertRunnable(self) -> None:
+        raise NotImplementedError
+
+    def _prepare(self) -> None:
+        """Under the lock, before the program starts."""
+
+    def _beforeStart(self) -> None:
+        """Just before the program is started."""
+
+    def _command(self) -> tuple:
+        """(program, arguments, working directory, environment or None)."""
+        raise NotImplementedError
+
+    def _preparationError(self, error) -> Exception:
+        raise NotImplementedError
+
+    def _processFailure(self, outcome: ProcessOutcome) -> str | None:
+        raise NotImplementedError
+
+    def _collect(self, elapsed: float) -> tuple:
+        """(payload, message) once the program ended well: payload None if refused."""
+        raise NotImplementedError
+
+    def _uncheckedMessage(self, error) -> str:
+        raise NotImplementedError
+
+    def _result(self, payload, message: str, outcome: ProcessOutcome, elapsed: float):
+        raise NotImplementedError
+
+    # --- The run -----------------------------------------------------------
+
     def start(self) -> None:
-        self.build.assertRunnable(self.case)
+        self._assertRunnable()
         self.build.acquireLock()
         self._lockHeld = True
         try:
-            self.build.prepareOutputs(self.case)
-            # Written under the lock, so two runs never write one folder at once.
-            self.build.prepareInput(self.case)
+            self._prepare()
             self._runStartTime = self.build.stampLock()
             self._startedAt = time.monotonic()
-            self._process = OwnedProcess(
+            self._process = self._processType(
                 self._onProcessFinished,
                 processFactory=self._processFactory,
                 timeoutSec=self._timeoutSec,
+                logLabel=self.LOG_LABEL,
             )
-            self._stage(self.STAGE_RUNNING)
-            self._process.start(
-                str(self.build.executablePath),
-                [str(self.case.folder)],
-                str(self.build.sourceDirectory),
-                environment=self.build.processEnvironment(),
-            )
+            self._beforeStart()
+            program, arguments, workingDirectory, environment = self._command()
+            self._process.start(program, arguments, workingDirectory, environment=environment)
+            # Under the hand-off lock, and only while the program's end has not
+            # been taken: that end releases the lock.
+            programId = getattr(self._process, "processId", None)
+            if programId:
+                with self._handoff:
+                    if self._process is not None:
+                        self.build.recordProgram(programId)
         except OSError as error:
             self._abandon()
-            raise Uc1RunError(_("The UC1 run on cube {case} could not be prepared: {error}").format(
-                case=self.case.name, error=error
-            )) from error
+            raise self._preparationError(error) from error
         except Exception:
             self._abandon()
             raise
 
     def cancel(self) -> None:
-        """End the run without reporting it: kill and wait, then release the lock."""
+        """End the run: kill and wait, then release the lock; or wait for an end in hand."""
         self._abandon()
 
+    def _takeProcess(self, finishing: bool = False):
+        """Take the program, once. With `finishing`, its end is handled by this thread."""
+        with self._handoff:
+            process, self._process = self._process, None
+            if process is not None and finishing:
+                self._finishing = True
+                self._finishingThread = threading.get_ident()
+        return process
+
     def _abandon(self) -> None:
-        process, self._process = self._process, None
-        if process is not None:
-            process.kill()
+        process = self._takeProcess()
+        if process is None:
+            if self._finishing:
+                self._awaitFinish()
+            elif not self.lockKept:
+                # No program was started, or the run is over: nothing uses the build.
+                self._releaseLock()
+            return
+        process.kill()
+        if process.running:
+            # The program may still use the build: the lock is not released.
+            self.lockKept = True
+            logging.error("SLIAFlow: %s did not end when it was stopped; %s stays",
+                          self.build.PROGRAM_NAME, self.build.lockPath)
+            return
         self._releaseLock()
+
+    def _awaitFinish(self) -> None:
+        """Wait for the program's end, being handled, to read the output and release the lock."""
+        if self._finishingThread == threading.get_ident():
+            # Called from that end itself: waiting here would never end.
+            return
+        if not self._finished.wait(FINISH_WAIT_SEC):
+            self.lockKept = True
+            logging.error("SLIAFlow: %s's output was still being read when the run was stopped; "
+                          "%s may stay", self.build.PROGRAM_NAME, self.build.lockPath)
 
     def _releaseLock(self) -> None:
         if self._lockHeld:
             self._lockHeld = False
             self.build.releaseLock()
 
+    def _onProcessFinished(self, outcome: ProcessOutcome) -> None:
+        if self._takeProcess(finishing=True) is None:
+            return
+        elapsed = time.monotonic() - (self._startedAt or time.monotonic())
+        payload = None
+        try:
+            message = self._processFailure(outcome)
+            if message is None:
+                payload, message = self._collect(elapsed)
+        except Exception as error:
+            # Validating the output reads the filesystem, so it can fail in
+            # ways the checks do not turn into a refusal: a denied output
+            # folder, a volume that went away, a disc error. This is the last
+            # point at which the run can be reported. An exception raised out
+            # of the process-finished callback reaches Qt's signal dispatch,
+            # which drops it, so onFinished would never run and the module
+            # would stay in its capturing state with LiveView frozen for the
+            # rest of the session. Report it as a failed run instead.
+            logging.exception("SLIAFlow: the %s output could not be validated",
+                              self.build.PROGRAM_NAME)
+            payload = None
+            message = self._uncheckedMessage(error)
+        finally:
+            self._releaseLock()
+            self._finished.set()
+        self._onFinished(self._result(payload, message, outcome, elapsed))
+
+
+class Uc1Run(BuildRun):
+    """One UC1 run on the configured cube: input, checks, lock, process and outputs.
+
+    As `BuildRun`. The mapped cube UC1 reads is written under the lock, and the
+    five images are read and checked together: `onFinished` gets all five, or
+    none and the reason.
+    """
+
+    STAGE_RUNNING = "running"
+    STAGE_VALIDATING = "validating"
+    LOG_LABEL = "uc1"
+
+    def __init__(self, build: Uc1Build, case, onFinished, *, processFactory=None,
+                 timeoutSec=RUN_TIMEOUT_SEC, onStage=None, processType=None) -> None:
+        super().__init__(build, onFinished, processFactory=processFactory,
+                         timeoutSec=timeoutSec, processType=processType)
+        self.case = case
+        self._onStage = onStage
+
     def _stage(self, stage: str) -> None:
         if self._onStage is not None:
             self._onStage(stage)
 
-    def _onProcessFinished(self, outcome: ProcessOutcome) -> None:
-        if self._process is None:
-            return
-        self._process = None
-        elapsed = time.monotonic() - (self._startedAt or time.monotonic())
-        outputs = None
+    def _assertRunnable(self) -> None:
+        self.build.assertRunnable(self.case)
+
+    def _prepare(self) -> None:
+        self.build.prepareOutputs(self.case)
+        # Written under the lock, so two runs never write one folder at once.
+        self.build.prepareInput(self.case)
+
+    def _beforeStart(self) -> None:
+        self._stage(self.STAGE_RUNNING)
+
+    def _command(self) -> tuple:
+        return (str(self.build.executablePath), [str(self.case.folder)],
+                str(self.build.sourceDirectory), self.build.processEnvironment())
+
+    def _preparationError(self, error) -> Exception:
+        return Uc1RunError(_("The UC1 run on cube {case} could not be prepared: {error}").format(
+            case=self.case.name, error=error
+        ))
+
+    def _collect(self, elapsed: float) -> tuple:
+        self._stage(self.STAGE_VALIDATING)
+        hashes = {}
         try:
-            message = self._processFailure(outcome)
-            if message is None:
-                self._stage(self.STAGE_VALIDATING)
-                try:
-                    outputs = collectOutputs(self.build, self.case, self._runStartTime)
-                    message = _("UC1 finished on cube {case} in {seconds} s.").format(
-                        case=self.case.name, seconds=f"{elapsed:.1f}"
-                    )
-                except Uc1RunError as error:
-                    message = str(error)
-        except Exception as error:
-            # Validating the outputs reads the filesystem, so it can fail in
-            # ways collectOutputs does not turn into a Uc1RunError: a denied
-            # output folder, a volume that went away, a disc error. This is the
-            # last point at which the run can be reported. An exception raised
-            # out of the process-finished callback reaches Qt's signal
-            # dispatch, which drops it, so onFinished would never run and the
-            # module would stay in its capturing state with LiveView frozen for
-            # the rest of the session. Report it as a failed run instead.
-            logging.exception(
-                "SLIAFlow: the outputs of cube %s could not be validated", self.case.name
-            )
-            outputs = None
-            message = _(
-                "UC1 finished on cube {case}, but its outputs could not be checked: "
-                "{error}"
-            ).format(case=self.case.name, error=error)
-        finally:
-            self._releaseLock()
-        self._onFinished(Uc1RunResult(
+            outputs = collectOutputs(self.build, self.case, self._runStartTime, hashes)
+        except Uc1RunError as error:
+            return None, str(error)
+        return (outputs, hashes), _("UC1 finished on cube {case} in {seconds} s.").format(
+            case=self.case.name, seconds=f"{elapsed:.1f}"
+        )
+
+    def _uncheckedMessage(self, error) -> str:
+        return _(
+            "UC1 finished on cube {case}, but its outputs could not be checked: "
+            "{error}"
+        ).format(case=self.case.name, error=error)
+
+    def _result(self, payload, message: str, outcome: ProcessOutcome, elapsed: float):
+        outputs, hashes = payload if payload is not None else (None, None)
+        return Uc1RunResult(
             success=outputs is not None,
             case=self.case,
             message=message,
@@ -774,7 +1146,8 @@ class Uc1Run:
             stdout=outcome.stdout,
             stderr=outcome.stderr,
             elapsedSec=elapsed,
-        ))
+            outputSha256=hashes,
+        )
 
     def _processFailure(self, outcome: ProcessOutcome) -> str | None:
         name = self.case.name
