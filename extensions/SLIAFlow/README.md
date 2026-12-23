@@ -388,3 +388,68 @@ stand-in assumes about the real app.
   Disconnect, scene close, Reload and quit remove the received cube, any held
   one, and the cube written for a run. A run cube still in use is removed when
   its capture ends.
+
+## Separate processes: UC2's map from its own process (SLIA-048)
+
+`ADR-0008` runs UC1 and UC2 outside Slicer, fed by the HS cube distributor
+(`tools\processing\README.md`). Until `SLIA-050`, both ways of running stay,
+chosen under **Connections**:
+
+- **Processing**: `Inside Slicer` (the default; everything above) or
+  `Separate processes`. It is saved with the module's settings and can be
+  changed only while disconnected and with no capture running. Changing it
+  clears the result and the map shown.
+- **UC2 port**: where the UC2 process serves its status and maps, on the panel's
+  one host; 18956 by default, 0 to leave it out. Used only with separate
+  processes.
+
+With **Separate processes**:
+
+- Slicer starts neither UC1 nor UC2. Set **HS Cube** to the distributor's port,
+  18951. HS Cube shows the last complete cube received, whatever **Cube
+  source** says; Cube source and Recorded capture are disabled.
+- A **UC2** row follows the UC2 process's port: `Waiting for UC2`, then
+  `UC2 not running` with how to start it; `Connected`; `Error` with the reason
+  for a status or a map that breaks the contract. Received counts the maps on
+  this connection. The UC2 row has no OpenIGTLink connector: SLIAFlow reads the
+  port itself, every message whole and in order with its own metadata.
+- **Which map is shown.** A map is shown only with its own cube, the one whose
+  distributor capture ID it carries. A new cube takes the previous map down. A
+  map that arrives before its cube waits for it, the latest one only, and is
+  shown when the cube arrives. A map of an earlier cube never replaces the
+  current one. A map is checked before it is shown: RGB uint8, the size of its
+  cube, and the metadata of the contract's section 6. A map that fails the
+  check does not replace the map shown: that map stays, marked as previous,
+  and the line gives the reason until a map is shown or another cube arrives.
+  So does one that passes but cannot be put in the scene; when several maps
+  arrive together, the map kept is the one last put in the scene.
+- **Status.** The Enhanced Vascularization line says when UC2 is running on the
+  cube shown, why it failed or did not run on it, and, while connected, when
+  the link to UC2 is lost or not up, with the UC2 row's reason. When a later run
+  on the same capture fails, the map stays, its caption begins
+  `PREVIOUS MAP - a later run on this cube failed`, and the line gives the
+  reason.
+- **Capture** asks the distributor, with a `CaptureRequest` on the HS Cube
+  connection, to send the cube on HS Cube to UC1 and UC2 again. It does not
+  freeze the live view or save a picture. Under the button, the reason it is
+  disabled: no distributor (its status has not arrived on the HS Cube
+  connection), no cube from the distributor, or a request still unanswered. The
+  Status line gives the distributor's reply; a reply that does not come within
+  5 s, or is lost to a disconnection, is reported as unknown.
+- **Tumour Delineation** stays empty and says that UC1 does not run as a
+  separate process yet (`SLIA-049`).
+- The map node carries `SLIAFlow.CaptureId` (the distributor's), `SLIAFlow.RunId`,
+  `SLIAFlow.WorkId`, `SLIAFlow.OutputFile`, `SLIAFlow.DataOrigin` as the process
+  sent it, `SLIAFlow.RecordedCase = received-from-app`, the detail
+  `real UC2 blood-vessel enhancement, ` followed by the cube's own detail, and
+  `SLIAFlow.Uc2Parameters`.
+- Disconnect, closing the scene, Reload and quitting remove the cube and the
+  map; on the next Connect the distributor and the UC2 process send the last
+  cube and its map again, and no new UC2 run takes place.
+
+To run the separated session with the stand-in, then connect Slicer with
+Processing set to Separate processes, HS Cube port 18951 and UC2 port 18956:
+
+```powershell
+.\scripts\development\run-separated-session.ps1
+```

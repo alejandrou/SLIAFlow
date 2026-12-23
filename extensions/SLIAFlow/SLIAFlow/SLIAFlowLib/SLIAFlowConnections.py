@@ -39,19 +39,43 @@ per port, and a probe connection would be that client.
 The LiveView port's frames can be shown in the live pane (SLIA-037):
 `takeLiveViewFrame` copies the newest frame the connector delivered and has
 not handed over yet, so that the connector's own node never reaches a view.
+
+With separate processes (SLIA-048, ADR-0008), HS Cube is the distributor's
+port, and a UC2 row reads the UC2 process's port with SLIAFlow's own
+`ResultLinkReader`; it has no connector, as it is not the app's. The HS Cube
+socket also carries Slicer's `CaptureRequest` to the distributor and its
+`CaptureReply` back (contract section 9).
 """
 
 import datetime
 import logging
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 
 from .SLIAFlowReceivedCube import (
+    CAPTURE_ID_KEY,
+    CONTRACT_VERSION_KEY,
     CUBE_IDLE_SEC,
+    DATA_ORIGIN_KEY,
     CubeProgress,
     HsCubeReader,
     allocateNumpyCube,
+)
+from .SLIAFlowResults import (
+    CAPTURE_REPLY_DEVICE,
+    CAPTURE_REQUEST_DEVICE,
+    CONTRACT_VERSION,
+    DISTRIBUTOR_STATUS_DEVICE,
+    REASON_KEY,
+    REPLY_STATES,
+    REQUEST_ID_KEY,
+    RESULT_TIMEOUT_SEC,
+    STATE_KEY,
+    UC2_PORT,
+    ResultLinkReader,
+    packStringMessage,
 )
 
 try:
@@ -63,13 +87,17 @@ except ImportError:  # Outside Slicer, messages stay in English.
 CHANNEL_LIVE_VIEW = "LiveView"
 CHANNEL_STEREO = "Stereo"
 CHANNEL_HS_CUBE = "HS Cube"
+# The app's ports, each with a listed connector.
 CHANNELS = (CHANNEL_LIVE_VIEW, CHANNEL_STEREO, CHANNEL_HS_CUBE)
+# SLIA-048: the UC2 process's port, only with separate processes.
+CHANNEL_UC2 = "UC2"
 
 # IUMA's app (docs/hardware/acquisition_app_and_hardware.md section 4) and the
 # band count of IUMA's LCTF captures (ADR-0004 context).
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORTS = {CHANNEL_LIVE_VIEW: 18944, CHANNEL_STEREO: 18945, CHANNEL_HS_CUBE: 18946}
 DEFAULT_EXPECTED_BANDS = 109
+DEFAULT_UC2_PORT = UC2_PORT
 
 # vtkMRMLIGTLConnectorNode's state enum, mirrored from its header so that the
 # monitor runs without OpenIGTLink: StateOff, StateWaitConnection, StateConnected.
@@ -159,6 +187,17 @@ def liveViewRefusal(message: MessageObservation) -> str | None:
 
 
 @dataclass(frozen=True)
+class CaptureReply:
+    """The distributor's answer to one CaptureRequest (contract section 9)."""
+
+    requestId: str
+    # "accepted" or "skipped".
+    state: str
+    text: str
+    reason: str | None
+
+
+@dataclass(frozen=True)
 class ChannelRow:
     port: str
     channel: str
@@ -190,6 +229,18 @@ class ChannelMonitor:
         "Refused {message}. HS Cube takes one uint16 or float32 band per IMAGE, as the app "
         "sends it; the cube being received is unchanged."
     )
+    # SLIA-048: the UC2 process's row.
+    STATE_WAITING_UC2 = _("Waiting for UC2")
+    STATE_NOT_RUNNING_UC2 = _("UC2 not running")
+    UC2_NOT_RUNNING_DETAIL = _(
+        "Nothing answers on {host}:{port}. Start the UC2 process: run-separated-session.ps1 "
+        "starts it, or python -m stratum_processing.uc2 in tools/processing. SLIAFlow keeps "
+        "trying."
+    )
+    UC2_REFUSED_DETAIL = _(
+        "Refused {message}. What Enhanced Vascularization shows is unchanged."
+    )
+    MAPS_RECEIVED = _("{count} maps")
     PREVIOUS_INCOMPLETE_DETAIL = _("The previous cube was incomplete and was not used. {detail}")
     LAST_INCOMPLETE_DETAIL = _("The last cube was incomplete and was not used. {detail}")
 
@@ -220,6 +271,15 @@ class ChannelMonitor:
     def isCubeChannel(self) -> bool:
         return self.channel == CHANNEL_HS_CUBE
 
+    @property
+    def isUc2Channel(self) -> bool:
+        return self.channel == CHANNEL_UC2
+
+    @property
+    def connectorState(self) -> int:
+        """The connection's state as last given: off, waiting or connected."""
+        return self._connectorState
+
     def reset(self) -> None:
         """Forget every message and error, as for a new Connect."""
         self._error = None
@@ -230,6 +290,7 @@ class ChannelMonitor:
         self._last: MessageObservation | None = None
         self._times: deque = deque()
         self._progress = CubeProgress()
+        self._imagesReceived = 0
 
     def setError(self, reason: str | None) -> None:
         self._error = reason
@@ -251,12 +312,19 @@ class ChannelMonitor:
         self._times.append(message.time)
         while self._times and self._times[0] < message.time - self.RATE_WINDOW_SEC:
             self._times.popleft()
+        self._imagesReceived += 1
         self._messageError = None
 
     def messageRefused(self, message: MessageObservation, reason: str) -> None:
-        """A message the HS Cube reader refused: an error until a band is accepted."""
-        self.messageReceived(message)
-        self._messageError = self.REFUSED_DETAIL.format(message=reason)
+        """A message a reader refused: an error until an image is accepted.
+
+        A refusal that is about no one message, such as a UC2 result whose
+        images did not all arrive, leaves the last message as it was.
+        """
+        if message.deviceName or message.messageType:
+            self.messageReceived(message)
+        refused = self.UC2_REFUSED_DETAIL if self.isUc2Channel else self.REFUSED_DETAIL
+        self._messageError = refused.format(message=reason)
 
     def setCubeProgress(self, progress: CubeProgress) -> None:
         """What the cube holds, as the reader's assembler counts it."""
@@ -278,9 +346,9 @@ class ChannelMonitor:
             return self.STATE_NOT_CONNECTED
         if self._connectorState == CONNECTOR_STATE_WAITING:
             if self._stateSince is not None and now - self._stateSince >= self.notRunningGraceSec:
-                return self.STATE_NOT_RUNNING
-            return self.STATE_WAITING
-        if self.isCubeChannel and self._messageError:
+                return self.STATE_NOT_RUNNING_UC2 if self.isUc2Channel else self.STATE_NOT_RUNNING
+            return self.STATE_WAITING_UC2 if self.isUc2Channel else self.STATE_WAITING
+        if (self.isCubeChannel or self.isUc2Channel) and self._messageError:
             return self.STATE_ERROR
         if self.isCubeChannel and self._progress.complete:
             return self.STATE_CUBE_COMPLETE
@@ -295,6 +363,8 @@ class ChannelMonitor:
             detail = self._error or self._messageError or ""
         elif state == self.STATE_NOT_RUNNING:
             detail = self.NOT_RUNNING_DETAIL.format(host=self.host, port=self.port)
+        elif state == self.STATE_NOT_RUNNING_UC2:
+            detail = self.UC2_NOT_RUNNING_DETAIL.format(host=self.host, port=self.port)
         elif state == self.STATE_CUBE_INCOMPLETE:
             detail = self._progress.incompleteDetail or ""
         elif self.isCubeChannel and self._progress.previousIncompleteDetail:
@@ -360,6 +430,8 @@ class ChannelMonitor:
                 received=self.bandsReceived, expected=self.bandsExpected or "?")
             if rate:
                 received += f" - {rate}"
+        elif self.isUc2Channel:
+            received = self.MAPS_RECEIVED.format(count=self._imagesReceived)
         else:
             received = rate or "-"
         return ChannelRow(str(self.port), self.channel, state, lastMessage, received, detail)
@@ -383,6 +455,8 @@ class SLIAFlowConnections:
         "{channels} are all set to port {port}. Give each channel its own port."
     )
     NO_PORT_ERROR = _("No channel has a port. Give at least one channel a port other than 0.")
+    # SLIA-048: a CaptureRequest that the HS Cube connection could not carry.
+    REQUEST_NOT_SENT = _("the HS Cube connection is closed")
     START_FAILED_ERROR = _("The connector for {host}:{port} could not start.")
     HS_CUBE_CONNECTOR_STOPPED_NOTE = _(
         "SLIAFlow stopped the HS Cube connector started in OpenIGTLinkIF: the app serves one "
@@ -418,6 +492,17 @@ class SLIAFlowConnections:
         self.isCubeAlreadyReceived = lambda cube: False
         self.readerFactory = HsCubeReader
         self._reader: HsCubeReader | None = None
+        # SLIA-048: the UC2 process's result port, read while connected with
+        # separate processes; what it brought and the distributor's replies.
+        self.resultReaderFactory = ResultLinkReader
+        self.resultTimeoutSec = RESULT_TIMEOUT_SEC
+        self._uc2Reader: ResultLinkReader | None = None
+        self._uc2Events: list = []
+        self._captureReplies: list = []
+        # Whether the distributor's status arrived on the current HS Cube
+        # connection: it sends one to every Slicer that connects (section 10).
+        self._distributorSeen = False
+        self._separated = False
         self._gilYieldTimer = None
         self._completedCube = None
         # When the listed HS Cube connector was first seen started, or None.
@@ -450,14 +535,25 @@ class SLIAFlowConnections:
     def connected(self) -> bool:
         return self._connected
 
-    def configure(self, host: str, ports: dict, expectedBands: int) -> None:
-        """Set the host, the port of each channel (0: not used) and the expected bands."""
+    @property
+    def separated(self) -> bool:
+        """Whether UC1 and UC2 run in separate processes, which adds the UC2 row (SLIA-048)."""
+        return self._separated
+
+    def configure(self, host: str, ports: dict, expectedBands: int,
+                  separated: bool = False) -> None:
+        """Set the host, the port of each channel (0: not used) and the expected bands.
+
+        With `separated`, the UC2 process's port is read too, from `ports[CHANNEL_UC2]`.
+        """
         if self._connected:
             raise RuntimeError("Disconnect before changing the connection settings.")
         listed = bool(self._connectors)
         self._removeConnectors()
         self._host = host or ""
-        self._ports = {channel: int(ports.get(channel, 0) or 0) for channel in CHANNELS}
+        self._separated = bool(separated)
+        channels = CHANNELS + ((CHANNEL_UC2,) if self._separated else ())
+        self._ports = {channel: int(ports.get(channel, 0) or 0) for channel in channels}
         self._expectedBands = int(expectedBands)
         self._monitors = {
             channel: ChannelMonitor(channel, self._host.strip(), port,
@@ -513,12 +609,14 @@ class SLIAFlowConnections:
             return
         import slicer
         scene = slicer.mrmlScene
-        if (set(self._connectors) == set(self._monitors)
+        appMonitors = {channel: monitor for channel, monitor in self._monitors.items()
+                       if channel in CHANNELS}
+        if (set(self._connectors) == set(appMonitors)
                 and all(scene.IsNodePresent(node) for node in self._connectors.values())):
             return
         self._removeConnectors()
         host = self._host.strip()
-        for channel, monitor in self._monitors.items():
+        for channel, monitor in appMonitors.items():
             connector = scene.AddNewNodeByClass(
                 self.CONNECTOR_CLASS,
                 self.CONNECTOR_NAME_FORMAT.format(channel=channel, port=monitor.port))
@@ -567,6 +665,8 @@ class SLIAFlowConnections:
         host = self._host.strip()
         self._completedCube = None
         self._cubeConnectorStartedAt = None
+        self._uc2Events, self._captureReplies = [], []
+        self._distributorSeen = False
         for channel, connector in self._connectors.items():
             monitor = self._monitors[channel]
             monitor.note = None
@@ -593,6 +693,14 @@ class SLIAFlowConnections:
             if not connector.Start():
                 monitor.setError(self.START_FAILED_ERROR.format(host=host, port=monitor.port))
             monitor.setConnectorState(connector.GetState(), now)
+        uc2Monitor = self._monitors.get(CHANNEL_UC2)
+        if uc2Monitor is not None:
+            uc2Monitor.note = None
+            self._uc2Reader = self.resultReaderFactory(
+                host, uc2Monitor.port, clock=self._clock, resultTimeoutSec=self.resultTimeoutSec)
+            self._uc2Reader.start()
+            self._startGilYield()
+            uc2Monitor.setConnectorState(CONNECTOR_STATE_WAITING, now)
         self._connected = True
         return True
 
@@ -604,10 +712,15 @@ class SLIAFlowConnections:
         """
         import slicer
         scene = slicer.mrmlScene
+        self._stopGilYield()
         if self._reader is not None:
-            self._stopGilYield()
             self._reader.stop()
             self._reader = None
+        if self._uc2Reader is not None:
+            self._uc2Reader.stop()
+            self._uc2Reader = None
+        self._uc2Events, self._captureReplies = [], []
+        self._distributorSeen = False
         self._completedCube = None
         for connector, tag in self._observerTags:
             connector.RemoveObserver(tag)
@@ -725,6 +838,99 @@ class SLIAFlowConnections:
                 self._followReader(connector, now)
             else:
                 self._follow(channel, connector, now)
+        self._followResults()
+
+    # ------------------------------------------------------------------
+    # Separate processes (SLIA-048)
+    # ------------------------------------------------------------------
+
+    @property
+    def distributorConnected(self) -> bool:
+        """Whether HS Cube is connected to the distributor: its status arrived on this connection."""
+        monitor = self._monitors.get(CHANNEL_HS_CUBE)
+        return (self._reader is not None and self._distributorSeen and monitor is not None
+                and monitor.connectorState == CONNECTOR_STATE_CONNECTED)
+
+    @property
+    def hsCubeConnected(self) -> bool:
+        monitor = self._monitors.get(CHANNEL_HS_CUBE)
+        return (self._reader is not None and monitor is not None
+                and monitor.connectorState == CONNECTOR_STATE_CONNECTED)
+
+    @property
+    def uc2Connected(self) -> bool:
+        monitor = self._monitors.get(CHANNEL_UC2)
+        return (self._uc2Reader is not None and monitor is not None
+                and monitor.connectorState == CONNECTOR_STATE_CONNECTED)
+
+    def uc2Row(self, now: float | None = None) -> ChannelRow | None:
+        """The UC2 row as it stands, or None without one; nothing is read for it."""
+        monitor = self._monitors.get(CHANNEL_UC2)
+        if monitor is None:
+            return None
+        return monitor.row(self._clock() if now is None else now)
+
+    def sendCaptureRequest(self, captureId: str) -> str | None:
+        """Ask the distributor to send capture `captureId` to UC1 and UC2 again (section 9).
+
+        Returns the request's ID, or None if the HS Cube connection could not
+        carry it. The answer comes back from `takeCaptureReplies`.
+        """
+        if self._reader is None:
+            return None
+        requestId = uuid.uuid4().hex
+        message = packStringMessage(
+            f"Send capture {captureId} to UC1 and UC2 again.", CAPTURE_REQUEST_DEVICE,
+            {CONTRACT_VERSION_KEY: CONTRACT_VERSION, CAPTURE_ID_KEY: captureId,
+             REQUEST_ID_KEY: requestId})
+        if not self._reader.send(message):
+            return None
+        logging.info("SLIAFlow: asked the distributor to send capture %s again (request %s)",
+                     captureId, requestId)
+        return requestId
+
+    def takeCaptureReplies(self) -> list:
+        """The distributor's CaptureReply messages since this was last called."""
+        replies, self._captureReplies = self._captureReplies, []
+        return replies
+
+    def takeUc2Events(self) -> list:
+        """UC2's checked statuses and whole outcomes, in stream order, since last called."""
+        events, self._uc2Events = self._uc2Events, []
+        return events
+
+    def _noteDistributorString(self, message) -> None:
+        """Take the distributor's status and replies from a STRING on HS Cube."""
+        metadata = message.metadata or {}
+        if message.deviceName == DISTRIBUTOR_STATUS_DEVICE:
+            self._distributorSeen = True
+        elif message.deviceName == CAPTURE_REPLY_DEVICE:
+            self._distributorSeen = True
+            state = metadata.get(STATE_KEY)
+            requestId = metadata.get(REQUEST_ID_KEY)
+            if requestId and state in REPLY_STATES:
+                self._captureReplies.append(CaptureReply(requestId, state, message.text or "",
+                                                         metadata.get(REASON_KEY)))
+
+    def _followResults(self) -> None:
+        """Take the UC2 reader's state, messages and events."""
+        if self._uc2Reader is None:
+            return
+        monitor = self._monitors[CHANNEL_UC2]
+        update = self._uc2Reader.poll()
+        monitor.setConnectorState(update.state, update.stateSince)
+        for message in update.messages:
+            observation = MessageObservation(
+                time=message.time, deviceName=message.deviceName,
+                messageType=message.messageType, size=message.size,
+                components=3 if message.size else None, scalarType=message.scalarType,
+                text=message.text,
+                simulated=(message.metadata or {}).get(DATA_ORIGIN_KEY) == SIMULATED_ORIGIN)
+            if message.refusal is None:
+                monitor.messageReceived(observation)
+            else:
+                monitor.messageRefused(observation, message.refusal)
+        self._uc2Events += update.events
 
     def _onConnectorEvent(self, caller, event) -> None:
         for channel, connector in self._connectors.items():
@@ -746,8 +952,15 @@ class SLIAFlowConnections:
         if self._reader is None:
             return
         update = self._reader.poll()
+        if update.state != CONNECTOR_STATE_CONNECTED or (
+                monitor.connectorState != CONNECTOR_STATE_CONNECTED):
+            # A new connection may be to another sender: the distributor is
+            # taken to be there only once its status arrives on it.
+            self._distributorSeen = False
         monitor.setConnectorState(update.state, update.stateSince)
         for message in update.messages:
+            if message.text is not None and message.refusal is None:
+                self._noteDistributorString(message)
             observation = MessageObservation(
                 time=message.time, deviceName=message.deviceName,
                 messageType=message.messageType, size=message.size,

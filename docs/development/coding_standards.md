@@ -26,7 +26,7 @@ Create the environment once:
 
 ```powershell
 py -3.10 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r tools\simulators\requirements.txt -r tools\simulators\requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -r tools\processing\requirements.txt -r tools\simulators\requirements-dev.txt
 ```
 
 `requirements-dev.txt` pins Ruff, so that local runs and CI use the same version. The script fails when the Ruff it finds is another version.

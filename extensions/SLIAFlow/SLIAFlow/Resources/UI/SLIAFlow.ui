@@ -89,17 +89,34 @@
        </widget>
       </item>
       <item row="2" column="1">
-       <widget class="QPushButton" name="captureButton">
-        <property name="enabled">
-         <bool>false</bool>
-        </property>
-        <property name="toolTip">
-         <string>Freeze LiveView, save the frame, run UC1 and the blood-vessel enhancement (UC2) in the background on the cube chosen under Cube source, and show the cube in HS Cube. Available while a live source shows a current frame and no capture is in progress.</string>
-        </property>
-        <property name="text">
-         <string>Capture</string>
-        </property>
-       </widget>
+       <layout class="QVBoxLayout" name="captureLayout">
+        <item>
+         <widget class="QPushButton" name="captureButton">
+          <property name="enabled">
+           <bool>false</bool>
+          </property>
+          <property name="toolTip">
+           <string>Inside Slicer: freeze LiveView, save the frame, run UC1 and the blood-vessel enhancement (UC2) in the background on the cube chosen under Cube source, and show the cube in HS Cube. Available while a live source shows a current frame and no capture is in progress. With separate processes: ask the distributor to send the cube on HS Cube to UC1 and UC2 again; LiveView goes on and nothing is saved.</string>
+          </property>
+          <property name="text">
+           <string>Capture</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QLabel" name="captureAvailabilityLabel">
+          <property name="text">
+           <string/>
+          </property>
+          <property name="wordWrap">
+           <bool>true</bool>
+          </property>
+          <property name="visible">
+           <bool>false</bool>
+          </property>
+         </widget>
+        </item>
+       </layout>
       </item>
       <item row="3" column="0">
        <widget class="QLabel" name="resultOutputLabel">
@@ -339,6 +356,43 @@
           </property>
           <property name="SlicerParameterName" stdset="0">
            <string>expectedBands</string>
+          </property>
+         </widget>
+        </item>
+        <item row="5" column="0">
+         <widget class="QLabel" name="processingModeLabel">
+          <property name="text">
+           <string>Processing:</string>
+          </property>
+         </widget>
+        </item>
+        <item row="5" column="1">
+         <widget class="QComboBox" name="processingModeSelector">
+          <property name="toolTip">
+           <string>Where UC1 and UC2 run. Inside Slicer: Capture runs them on the cube chosen under Cube source. Separate processes: the distributor sends each cube to the UC1 and UC2 processes, Slicer starts neither program and shows the last cube on HS Cube and UC2's map of it; HS Cube's port is then the distributor's, 18951. UC1 does not run as a separate process yet. It can be changed only while disconnected.</string>
+          </property>
+          <property name="SlicerParameterName" stdset="0">
+           <string>processingMode</string>
+          </property>
+         </widget>
+        </item>
+        <item row="6" column="0">
+         <widget class="QLabel" name="uc2PortLabel">
+          <property name="text">
+           <string>UC2 port:</string>
+          </property>
+         </widget>
+        </item>
+        <item row="6" column="1">
+         <widget class="QSpinBox" name="uc2PortSpinBox">
+          <property name="toolTip">
+           <string>The port the UC2 process sends its status and maps on, on the host above; 18956 by default, 0 to leave it out. Used only with separate processes. It can be changed only while disconnected.</string>
+          </property>
+          <property name="maximum">
+           <number>65535</number>
+          </property>
+          <property name="SlicerParameterName" stdset="0">
+           <string>uc2Port</string>
           </property>
          </widget>
         </item>

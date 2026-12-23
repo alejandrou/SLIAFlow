@@ -36,7 +36,7 @@ deliberately no second virtual environment.
 
 ```powershell
 py -3.10 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r tools\simulators\requirements.txt -r tools\simulators\requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -r tools\processing\requirements.txt -r tools\simulators\requirements-dev.txt
 ```
 
 `crcmod` 1.7 publishes no Windows wheel, so pip fetches the sdist and compiles

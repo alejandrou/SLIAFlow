@@ -15,8 +15,10 @@ from .SLIAFlowConnections import (
     DEFAULT_EXPECTED_BANDS,
     DEFAULT_HOST,
     DEFAULT_PORTS,
+    DEFAULT_UC2_PORT,
 )
 from .SLIAFlowUc1Run import OUTPUT_FILE_NAMES
+from .SLIAFlowWorkCube import WORK_CUBE_NAME
 
 # The Tumour Delineation panel shows one UC1 output image at a time, chosen by
 # its exact file name. A run opens on the calibrated RGB image, which is the
@@ -54,12 +56,19 @@ CUBE_SOURCE_DISK = "Cube on disk"
 CUBE_SOURCE_APP = "Last cube from the app"
 CUBE_SOURCES = (CUBE_SOURCE_DISK, CUBE_SOURCE_APP)
 # The name UC1 and UC2 know a received cube by: the folder it is written to.
-RECEIVED_CUBE_NAME = "received-from-app"
+RECEIVED_CUBE_NAME = WORK_CUBE_NAME
 
 # SLIA-037: which source the live pane shows. Stored as shown.
 LIVE_SOURCE_CAMERA = "Laptop camera"
 LIVE_SOURCE_APP = "LiveView from the app"
 LIVE_SOURCES = (LIVE_SOURCE_CAMERA, LIVE_SOURCE_APP)
+
+# SLIA-048 (ADR-0008): where UC1 and UC2 run. Stored as shown. With separate
+# processes Slicer starts neither program: it shows what the distributor and
+# the processes send. Until SLIA-050 the first stays the default.
+PROCESSING_IN_SLICER = "Inside Slicer"
+PROCESSING_SEPARATE = "Separate processes"
+PROCESSING_MODES = (PROCESSING_IN_SLICER, PROCESSING_SEPARATE)
 
 
 def calibratedCubeDetail(cubeName: str) -> str:
@@ -116,3 +125,6 @@ class SLIAFlowParameterNode:
     cubeSource: Annotated[str, Choice(list(CUBE_SOURCES)), Default(CUBE_SOURCE_DISK)]
     # SLIA-037.
     liveSource: Annotated[str, Choice(list(LIVE_SOURCES)), Default(LIVE_SOURCE_CAMERA)]
+    # SLIA-048.
+    processingMode: Annotated[str, Choice(list(PROCESSING_MODES)), Default(PROCESSING_IN_SLICER)]
+    uc2Port: Annotated[int, WithinRange(0, 65535), Default(DEFAULT_UC2_PORT)]
