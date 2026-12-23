@@ -107,3 +107,37 @@ characters for the input, 255 for the output). After it: a non-zero exit, a
 crash, a timeout, any of UC2's error lines on either stream whatever the exit
 code, or a missing, stale, undecodable or wrongly sized PNG fails the run. A
 failed or refused UC2 run never fails UC1's.
+
+## How the UC2 process runs it
+
+With separate processes (`ADR-0008`, `SLIA-048`), `tools\processing`'s UC2
+process runs the same build through the same `SLIAFlowUc2Run.Uc2Run`, with the
+same checks before and after, the same 30 s timeout and the same lock, so it and
+an in-Slicer run never run UC2 at once: the second is refused with the lock's
+reason. Only two things differ:
+
+- the process is started with Python's `subprocess` (`child_process.PopenProcess`)
+  instead of Qt's `QProcess`, and its output lines are printed as
+  `[uc2] uc2_bvmap.exe: ...`;
+- the PNG is decoded with OpenCV instead of VTK. `SLIAFlowTest.test_uc2MapDecodersAgree`
+  checks that both give the same pixels, and `check_uc2_process.py` that the map
+  Slicer receives equals the PNG pixel for pixel.
+
+Either way the PNG is read once, while the lock is held, and the map is
+decoded from those bytes; the SHA-256 the UC2 process prints is that of the
+same bytes. A run stopped just as its program ends waits for that read and
+the lock's release.
+
+The lock file names the process that holds it, and UC2's program once
+started (the UC2 process records it; Qt's process in Slicer does not), each
+by process ID and creation time. A lock left by a killed run is deleted with
+the UC2 process's `--reclaim-build-lock`, which leaves it while either of
+them, or any program started from `build\uc2\source\uc2_bvmap.exe`, runs
+(tools/processing/README.md).
+
+UC2 reads a folder, so each cube from the distributor is first written as ENVI
+float32, under the names above, to `build\uc2-process\received-from-app\`;
+both files are deleted after the run. On `S-N-002-04` through the stand-in and the
+distributor, the map's SHA-256 is
+`605BF532810C85DC8752CB437E842CB1DC044225976CABF3EECC9FE7899E4CCD`, the hash
+recorded for UC2 on that capture (`scripts\development\check-uc2.py`).

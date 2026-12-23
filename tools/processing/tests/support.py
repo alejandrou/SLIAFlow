@@ -32,7 +32,7 @@ START_ATTEMPTS = 3
 
 _HEADER = struct.Struct("> H 12s 20s I I Q Q")
 _IMAGE_HEADER = struct.Struct("> H B B B B 3H 12f 3H 3H")
-_SCALARS = {5: "u2", 10: "f4"}
+_SCALARS = {3: "u1", 5: "u2", 10: "f4"}
 
 
 @dataclass
@@ -76,13 +76,14 @@ def parseMessage(header: bytes, body: bytes) -> Message:
     message = Message(messageType, deviceName, version, metadata)
     if messageType == "IMAGE":
         fields = _IMAGE_HEADER.unpack_from(content)
-        scalar, endian = fields[2], fields[3]
+        components, scalar, endian = fields[1], fields[2], fields[3]
         message.size = tuple(fields[5:8])
         message.offset = fields[22]
         samples, lines = fields[23], fields[24]
         dtype = numpy.dtype(("<" if endian == 2 else ">") + _SCALARS[scalar])
+        shape = (lines, samples) if components == 1 else (lines, samples, components)
         message.pixels = numpy.frombuffer(content[_IMAGE_HEADER.size:], dtype=dtype).reshape(
-            lines, samples)
+            shape)
     elif messageType == "STRING":
         _encoding, length = struct.unpack_from("> H H", content)
         message.text = content[4:4 + length].decode()
@@ -342,6 +343,23 @@ class StandInProcess:
             self.process.terminate()
         self.process.wait(timeout=10)
         self._reader.join(timeout=5)
+
+
+def processAlive(processId: int) -> bool:
+    """Whether a process of this ID is still running (Windows)."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x1000, False, processId)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_uint32()
+        kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 def freeBasePort() -> int:

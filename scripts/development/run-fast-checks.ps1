@@ -14,7 +14,7 @@ if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
     Write-Host "ERROR: The repository virtual environment is missing: $pythonPath" -ForegroundColor Red
     Write-Host "Create it from the repository root:"
     Write-Host "  py -3.10 -m venv .venv"
-    Write-Host "  .\.venv\Scripts\python.exe -m pip install -r tools\simulators\requirements.txt -r tools\simulators\requirements-dev.txt"
+    Write-Host "  .\.venv\Scripts\python.exe -m pip install -r tools\processing\requirements.txt -r tools\simulators\requirements-dev.txt"
     exit 1
 }
 

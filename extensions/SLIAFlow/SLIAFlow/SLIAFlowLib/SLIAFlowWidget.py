@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -11,8 +12,13 @@ from slicer.ScriptedLoadableModule import ScriptedLoadableModuleWidget
 from slicer.util import VTKObservationMixin
 
 from .SLIAFlowCalibratedCube import CalibratedCubeError
-from .SLIAFlowConnections import CHANNEL_HS_CUBE, CHANNEL_LIVE_VIEW, CHANNEL_STEREO
-from .SLIAFlowLogic import SLIAFlowLogic
+from .SLIAFlowConnections import (
+    CHANNEL_HS_CUBE,
+    CHANNEL_LIVE_VIEW,
+    CHANNEL_STEREO,
+    CHANNEL_UC2,
+)
+from .SLIAFlowLogic import RUN_ID_ATTRIBUTE, SLIAFlowLogic
 from .SLIAFlowParameterNode import (
     CAPTURE_ID_ATTRIBUTE,
     CUBE_SOURCE_APP,
@@ -21,12 +27,20 @@ from .SLIAFlowParameterNode import (
     DEFAULT_RESULT_OUTPUT,
     LIVE_SOURCE_APP,
     LIVE_SOURCES,
+    PROCESSING_SEPARATE,
     RECEIVED_CUBE_NAME,
     RECORDED_CASE_ATTRIBUTE,
     SIMULATED_ORIGIN,
     SIMULATION_DETAIL_ATTRIBUTE,
     WAVELENGTHS_ASSUMED_ATTRIBUTE,
     SLIAFlowParameterNode,
+)
+from .SLIAFlowResults import (
+    STATE_ACCEPTED,
+    STATE_RUNNING,
+    STATE_SKIPPED,
+    OutcomeMatcher,
+    WorkerOutcome,
 )
 from .SLIAFlowUc1Run import OUTPUT_FILE_NAMES, Uc1Run, Uc1RunError
 from .SLIAFlowUc2Run import Uc2RunError, uc2ParametersText
@@ -240,6 +254,60 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         "captures. Not validated."
     )
     VASCULAR_FAILED_STATUS = _("Enhanced vascularization (UC2) failed: {message}")
+
+    # SLIA-048 (ADR-0008): with separate processes, Slicer runs neither UC1 nor
+    # UC2. The UC2 process sends its map of each cube the distributor sends;
+    # Capture only asks the distributor to send the cube on HS Cube again.
+    SEPARATED_RESULT_MESSAGE = _(
+        "No tumour delineation with separate processes:\nUC1 does not run as a separate "
+        "process yet."
+    )
+    SEPARATED_RESULT_NONE_STATUS = _(
+        "No UC1 result: with separate processes UC1 does not run yet, so Tumour Delineation "
+        "stays empty. Choose Inside Slicer under Connections to run it."
+    )
+    VASCULAR_SEPARATED_NONE_STATUS = _(
+        "No enhanced vascularization yet: the UC2 process sends its map once it has run on the "
+        "cube on HS Cube."
+    )
+    VASCULAR_SKIPPED_STATUS = _("UC2 did not run on {cube}: {message}")
+    VASCULAR_PREVIOUS_STATUS = _(
+        "Previous map: a later UC2 run on {cube} failed: {message} The map shown is from an "
+        "earlier run."
+    )
+    VASCULAR_PREVIOUS_CAPTION = _("PREVIOUS MAP - a later run on this cube failed")
+    VASCULAR_NO_REASON = _("UC2 gave no reason.")
+    VASCULAR_NO_LOGIC_REASON = _("The module is not ready to show a map.")
+    UC2_NOT_CONNECTED_STATUS = _("UC2 is not connected: {detail}")
+    UC2_LINK_LOST_STATUS = _(
+        "The link to UC2 is lost, so its map is no longer updated: {detail}"
+    )
+    UC2_NO_PORT_STATUS = _(
+        "UC2 has no port under Connections, so its map is not received."
+    )
+    CAPTURE_NEEDS_DISTRIBUTOR = _(
+        "Capture needs the distributor: connect to its HS Cube port under Connections."
+    )
+    CAPTURE_NEEDS_DISTRIBUTED_CUBE = _(
+        "Capture needs a cube from the distributor on HS Cube, and none has arrived yet."
+    )
+    CAPTURE_REQUEST_PENDING = _("Waiting for the distributor's reply to the last request.")
+    CAPTURE_REQUEST_SENT_STATUS = _(
+        "Asked the distributor to send capture {captureId} to UC1 and UC2 again; waiting for "
+        "its reply."
+    )
+    CAPTURE_REQUEST_NOT_SENT_STATUS = _(
+        "The request could not be sent: the HS Cube connection is closed."
+    )
+    CAPTURE_REQUEST_ACCEPTED_STATUS = _("The distributor accepted the request. {text}")
+    CAPTURE_REQUEST_SKIPPED_STATUS = _("The distributor did not send the cube again: {text}")
+    CAPTURE_REQUEST_UNKNOWN_STATUS = _(
+        "No reply to the request for capture {captureId} came {why}, so whether UC1 and UC2 "
+        "run on it again is unknown."
+    )
+    CAPTURE_REPLY_WITHIN = _("within {seconds:g} s")
+    CAPTURE_REPLY_CONNECTION_CLOSED = _("before the HS Cube connection closed")
+    CAPTURE_REPLY_TIMEOUT_SEC = 5.0
     SPECTRUM_PROMPT = _("Click a pixel of HS Cube to plot its stored values.")
     SPECTRUM_LABEL = _(
         "Pixel column {column}, row {row} of {cube}: stored values, not an analysis."
@@ -266,6 +334,8 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         "stereoPortSpinBox",
         "hsCubePortSpinBox",
         "expectedBandsSpinBox",
+        "processingModeSelector",
+        "uc2PortSpinBox",
     )
 
     def __init__(self, parent=None) -> None:
@@ -356,6 +426,13 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # whether the list is being refilled, which is not a choice.
         self._captureListIds: list[str] = []
         self._fillingCaptureList = False
+        # SLIA-048. Which UC2 outcome is shown, from the stream's order and the
+        # cube on HS Cube; whether the UC2 link was connected since Connect;
+        # and the CaptureRequest awaiting its reply: (request ID, capture ID,
+        # the time it was sent).
+        self._uc2Matcher = OutcomeMatcher(validate=self._uc2MapRefusal)
+        self._uc2WasConnected = False
+        self._captureRequest = None
 
     def setup(self) -> None:
         super().setup()
@@ -516,6 +593,9 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._refreshCaptureList()
         self._observeConnectionSettings()
         self._refreshConnections()
+        if self._separated() and self._parameterNode is not None:
+            # Leaving the module removed the map; what is current comes back.
+            self._applyUc2Outcome()
         if self._parameterNode is not None and self.logic is not None:
             # OpenIGTLinkIF lists the app's ports from the moment SLIAFlow opens.
             self.logic.connections.listConnectors()
@@ -788,6 +868,22 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         button = getattr(getattr(self, "ui", None), "captureButton", None)
         if button is None or self.logic is None:
             return
+        self._refreshProcessingModeControl()
+        availability = self.ui.captureAvailabilityLabel
+        if self._separated():
+            # SLIA-048: Capture asks the distributor; the reason it cannot is
+            # under the button. The cube is the distributor's, never one on disk.
+            reason = self._captureUnavailableReason()
+            button.setEnabled(reason is None)
+            if availability.text != (reason or ""):
+                availability.setText(reason or "")
+            availability.setVisible(reason is not None)
+            self.ui.cubeSourceSelector.setEnabled(False)
+            self.ui.liveSourceSelector.setEnabled(True)
+            self.ui.captureSelector.setEnabled(False)
+            self.ui.captureRefreshButton.setEnabled(False)
+            return
+        availability.setVisible(False)
         button.setEnabled(self.logic.liveActive and not self._captureInProgress)
         # The cube a capture runs on stays on HS Cube until the capture ends,
         # and the frozen frame on the live pane.
@@ -801,6 +897,9 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def _onCaptureClicked(self) -> None:
         if self.logic is None or self._parameterNode is None:
+            return
+        if self._separated():
+            self._requestCapture()
             return
         if self._captureInProgress or not self.logic.liveActive:
             return
@@ -1033,7 +1132,14 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             label.setText(self.SPECTRUM_PROMPT)
 
     def _cubeSourceIsApp(self) -> bool:
+        """Whether HS Cube shows the last cube received: always so with separate processes."""
+        if self._separated():
+            return True
         return self._parameterNode is not None and self._parameterNode.cubeSource == CUBE_SOURCE_APP
+
+    def _separated(self) -> bool:
+        """Whether UC1 and UC2 run in separate processes, as the connections are set (SLIA-048)."""
+        return self.logic is not None and self.logic.connections.separated
 
     def _displayedCubeNode(self):
         """The cube HS Cube shows: the last one from the app, or the one read for the capture."""
@@ -1460,7 +1566,8 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         label = getattr(getattr(self, "ui", None), "resultStatusLabel", None)
         sourceLabel = getattr(getattr(self, "ui", None), "resultSourceValueLabel", None)
         if self._resultCaseName is None:
-            text, style, source = self.RESULT_NONE_STATUS, "", _("None")
+            text = self.SEPARATED_RESULT_NONE_STATUS if self._separated() else self.RESULT_NONE_STATUS
+            style, source = "", _("None")
         else:
             fileName = self._selectedOutput()
             words = self._cubeText(self._resultCaseName, self._resultSimulated)
@@ -1495,7 +1602,7 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if node is None:
                 self._clearSliceLayers(resultWidget)
                 self._removePanelCaption(self.RESULT_VIEW_NAME)
-                self._showWaitingAnnotation(resultWidget)
+                self._showWaitingAnnotation(resultWidget, self._resultWaitingMessage())
             else:
                 self._removeWaitingAnnotation()
                 # Until SLIA-033 the result is not from the cube HS Cube shows,
@@ -1621,12 +1728,11 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     self._fittedVascularCaptureId = self._vascularCaptureId
                 composite.SetForegroundVolumeID(None)
                 composite.SetLabelVolumeID(None)
-                self._showPanelCaption(
-                    self.VASCULAR_VIEW_NAME,
-                    self.VASCULAR_CAPTION.format(
-                        **self._cubeText(self._vascularCaseName, self._vascularSimulated)),
-                    layoutManager,
-                )
+                caption = self.VASCULAR_CAPTION.format(
+                    **self._cubeText(self._vascularCaseName, self._vascularSimulated))
+                if self._separated() and self._uc2Matcher.shownPrevious:
+                    caption = f"{self.VASCULAR_PREVIOUS_CAPTION}\n{caption}"
+                self._showPanelCaption(self.VASCULAR_VIEW_NAME, caption, layoutManager)
             vascularView = vascularWidget.sliceView()
             if vascularView is not None:
                 vascularView.forceRender()
@@ -1637,7 +1743,9 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         label = getattr(getattr(self, "ui", None), "vascularStatusLabel", None)
         if label is None:
             return
-        if self._uc2Pending:
+        if self._separated():
+            text = self._separatedVascularStatus()
+        elif self._uc2Pending:
             text = self.VASCULAR_RUNNING_STATUS.format(**self._cubeText(self._vascularRunningCase))
         elif self._vascularError:
             text = self.VASCULAR_FAILED_STATUS.format(message=self._vascularError)
@@ -1647,7 +1755,48 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                                parameters=uc2ParametersText())
         else:
             text = self.VASCULAR_NONE_STATUS
-        label.setText(text)
+        if label.text != text:
+            label.setText(text)
+
+    def _separatedVascularStatus(self) -> str:
+        """What UC2 does about the cube on HS Cube, and the link to it when it is down."""
+        matcher = self._uc2Matcher
+        activity = matcher.activity
+        cubeNode = self.logic.receivedCubeNode() if self.logic is not None else None
+        cubeSimulated = (cubeNode is not None
+                         and cubeNode.GetAttribute(DATA_ORIGIN_ATTRIBUTE) == SIMULATED_ORIGIN)
+        cubeWords = self._cubeText(RECEIVED_CUBE_NAME, cubeSimulated)
+        if activity is not None and activity.captureId is not None and activity.state == STATE_RUNNING:
+            text = self.VASCULAR_RUNNING_STATUS.format(**cubeWords)
+        elif activity is not None and activity.captureId is not None and activity.state == STATE_SKIPPED:
+            text = self.VASCULAR_SKIPPED_STATUS.format(
+                message=activity.reason or activity.text, **cubeWords)
+        elif self._vascularError and matcher.shownPrevious:
+            text = self.VASCULAR_PREVIOUS_STATUS.format(message=self._vascularError, **cubeWords)
+        elif self._vascularError:
+            text = self.VASCULAR_FAILED_STATUS.format(message=self._vascularError)
+        elif self._vascularCaseName is not None:
+            text = self.VASCULAR_STATUS.format(**self._cubeText(self._vascularCaseName,
+                                                                 self._vascularSimulated),
+                                               parameters=uc2ParametersText())
+        else:
+            text = self.VASCULAR_SEPARATED_NONE_STATUS
+        link = self._uc2LinkText()
+        return f"{text}\n{link}" if link else text
+
+    def _uc2LinkText(self) -> str:
+        """Why UC2's map cannot arrive while connected, or an empty string."""
+        connections = self.logic.connections if self.logic is not None else None
+        if connections is None or not connections.connected:
+            return ""
+        row = connections.uc2Row()
+        if row is None:
+            return self.UC2_NO_PORT_STATUS
+        if connections.uc2Connected:
+            return ""
+        detail = row.detail or row.state
+        return (self.UC2_LINK_LOST_STATUS if self._uc2WasConnected
+                else self.UC2_NOT_CONNECTED_STATUS).format(detail=detail)
 
     def _forgetVascularMap(self) -> None:
         """Remove the map and everything that describes it."""
@@ -1678,8 +1827,10 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             parameters.igtlHost,
             ((CHANNEL_LIVE_VIEW, parameters.liveViewPort),
              (CHANNEL_STEREO, parameters.stereoPort),
-             (CHANNEL_HS_CUBE, parameters.hsCubePort)),
+             (CHANNEL_HS_CUBE, parameters.hsCubePort),
+             (CHANNEL_UC2, parameters.uc2Port)),
             parameters.expectedBands,
+            parameters.processingMode == PROCESSING_SEPARATE,
         )
 
     def _applyConnectionSettings(self) -> None:
@@ -1689,10 +1840,34 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         settings = self._connectionSettings()
         if settings is None or settings == self._appliedConnectionSettings:
             return
-        host, ports, expectedBands = settings
+        host, ports, expectedBands, separated = settings
+        wasSeparated = self.logic.connections.separated
         # Listed connectors are listed again for the new settings.
-        self.logic.connections.configure(host, dict(ports), expectedBands)
+        self.logic.connections.configure(host, dict(ports), expectedBands, separated=separated)
         self._appliedConnectionSettings = settings
+        if separated != wasSeparated:
+            self._onProcessingModeChanged()
+
+    def _onProcessingModeChanged(self) -> None:
+        """Start the panels afresh: nothing shown came from the other way of running (SLIA-048)."""
+        if self._captureInProgress:
+            self._cancelCapture()
+        self._uc2Matcher.reset()
+        self._captureRequest = None
+        self._forgetResult()
+        self._forgetVascularMap()
+        self._refreshCaptureControls()
+        self._resetSpectrumLabel()
+        self._showResult()
+        self._showCube()
+        self._showVascularMap()
+
+    def _refreshProcessingModeControl(self) -> None:
+        selector = getattr(getattr(self, "ui", None), "processingModeSelector", None)
+        if selector is None or self.logic is None:
+            return
+        # Not while a capture runs inside Slicer, nor while connected.
+        selector.setEnabled(not self.logic.connections.connected and not self._captureInProgress)
 
     def _observeConnectionSettings(self) -> None:
         node = self._parameterNode.parameterNode if self._parameterNode is not None else None
@@ -1735,10 +1910,13 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         cube = connections.takeCompletedCube()
         if cube is not None:
             self._receiveCube(cube)
+        self._followUc2()
+        self._followCaptureReply()
         connected = connections.connected
         self.ui.connectButton.setText(self.DISCONNECT_TEXT if connected else self.CONNECT_TEXT)
         for name in self.CONNECTION_SETTING_CONTROLS:
             getattr(self.ui, name).setEnabled(not connected)
+        self._refreshCaptureControls()
 
     def _onConnectClicked(self) -> None:
         if self.logic is None:
@@ -1752,6 +1930,8 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._refreshConnections()
             return
         self._applyConnectionSettings()
+        self._uc2WasConnected = False
+        self._captureRequest = None
         if connections.connect() and self._connectionsTimer is not None:
             self._connectionsTimer.start()
         self._refreshConnections()
@@ -1780,6 +1960,10 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if self._cubeSourceIsApp():
             self._resetSpectrumLabel()
             self._showCube()
+        # SLIA-048: the map shown is about the cube before; one that came
+        # before this cube is shown now.
+        if self._separated() and self._uc2Matcher.cubeArrived(cube.captureId or None):
+            self._applyUc2Outcome()
 
     def _forgetReceivedCube(self) -> None:
         """Remove the received cube, any held one, and the cube written for a run.
@@ -1791,6 +1975,10 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if self.logic is None:
             return
         self.logic.removeReceivedCubeNode()
+        if self._separated():
+            # A new connection replays what is current.
+            self._uc2Matcher.reset()
+            self._applyUc2Outcome()
         if self._captureInProgress:
             self._removeRunCubeAfterCapture = True
         else:
@@ -1798,6 +1986,146 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if self._cubeSourceIsApp():
             self._resetSpectrumLabel()
             self._showCube()
+
+    # ------------------------------------------------------------------
+    # Separate processes (SLIA-048, ADR-0008)
+    #
+    # The UC2 process's statuses and maps go through an OutcomeMatcher, which
+    # decides from the stream's order and the cube on HS Cube which map is
+    # current. Capture asks the distributor for the cube on HS Cube again.
+    # ------------------------------------------------------------------
+
+    def _followUc2(self) -> None:
+        """Take what UC2 sent since the last refresh, and show what it changed."""
+        if self.logic is None or not self._separated():
+            return
+        connections = self.logic.connections
+        changed = False
+        for event in connections.takeUc2Events():
+            if isinstance(event, WorkerOutcome):
+                changed = self._uc2Matcher.outcomeArrived(event) or changed
+            else:
+                changed = self._uc2Matcher.statusArrived(event) or changed
+        if connections.uc2Connected:
+            self._uc2WasConnected = True
+        if changed:
+            self._applyUc2Outcome()
+        else:
+            # The link's state is part of the text.
+            self._updateVascularStatus()
+
+    def _uc2MapRefusal(self, outcome) -> str | None:
+        """Why UC2's map cannot be shown with the cube on HS Cube, or None; asked before it is."""
+        if self.logic is None:
+            return self.VASCULAR_NO_LOGIC_REASON
+        return self.logic.receivedVascularMapRefusal(outcome, self.logic.receivedCubeNode())
+
+    def _applyUc2Outcome(self) -> None:
+        """Make Enhanced Vascularization and its status say what the matcher decided.
+
+        The matcher has checked the map against the cube. If putting it in the
+        scene fails all the same, the last map installed stays, with the reason:
+        not one that came after it in the same poll, which never was.
+        """
+        if self.logic is None:
+            return
+        matcher = self._uc2Matcher
+        shown = matcher.shown
+        node = self.logic.vascularMapNode()
+
+        def isInstalled(outcome) -> bool:
+            return node is not None and outcome is not None and (
+                node.GetAttribute(RUN_ID_ATTRIBUTE) == outcome.runId
+                and node.GetAttribute(CAPTURE_ID_ATTRIBUTE) == outcome.captureId)
+
+        if shown is not None and not isInstalled(shown):
+            try:
+                self.logic.acceptReceivedVascularMap(shown, self.logic.receivedCubeNode())
+            except Exception as error:
+                logging.exception("SLIAFlow: UC2's map of capture %s could not be shown",
+                                  shown.captureId)
+                # The node of the map installed last, if any, is still in the scene.
+                matcher.refuse(shown, _("The map could not be shown: {error}").format(error=error))
+                shown = matcher.shown
+                if shown is not None and not isInstalled(shown):
+                    shown = None
+                    matcher.shown, matcher.shownPrevious = None, False
+        # What is in the scene from here on: the map a later failure gives way to.
+        matcher.confirmShown()
+        if shown is None:
+            self.logic.removeVascularMapNode()
+            self._vascularCaseName = None
+            self._vascularCaptureId = None
+        else:
+            logging.info("SLIAFlow: UC2's map of capture %s, run %s, is shown",
+                         shown.captureId, shown.runId)
+            self._vascularCaseName = RECEIVED_CUBE_NAME
+            self._vascularCaptureId = shown.captureId
+            self._vascularSimulated = shown.images[0].dataOrigin == SIMULATED_ORIGIN
+        self._vascularError = None
+        if matcher.failure is not None:
+            self._vascularError = matcher.failureReason or self.VASCULAR_NO_REASON
+        self._updateVascularStatus()
+        self._showVascularMap()
+
+    def _captureUnavailableReason(self) -> str | None:
+        """Why Capture cannot ask the distributor now, or None."""
+        if self.logic is None:
+            return self.CAPTURE_NEEDS_DISTRIBUTOR
+        if not self.logic.connections.distributorConnected:
+            return self.CAPTURE_NEEDS_DISTRIBUTOR
+        node = self.logic.receivedCubeNode()
+        if node is None or not node.GetAttribute(self.logic.DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE):
+            return self.CAPTURE_NEEDS_DISTRIBUTED_CUBE
+        if self._captureRequest is not None:
+            return self.CAPTURE_REQUEST_PENDING
+        return None
+
+    def _requestCapture(self) -> None:
+        """Ask the distributor to send the cube on HS Cube to UC1 and UC2 again (section 9).
+
+        Nothing is frozen, saved or run here: the processes answer with a new
+        run, which arrives as any other.
+        """
+        reason = self._captureUnavailableReason()
+        if reason is not None:
+            self._setStatus(reason)
+            return
+        captureId = self.logic.receivedCubeNode().GetAttribute(
+            self.logic.DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE)
+        requestId = self.logic.connections.sendCaptureRequest(captureId)
+        if requestId is None:
+            self._setStatus(self.CAPTURE_REQUEST_NOT_SENT_STATUS)
+            return
+        self._captureRequest = (requestId, captureId, time.monotonic())
+        self._setStatus(self.CAPTURE_REQUEST_SENT_STATUS.format(captureId=captureId))
+        self._refreshCaptureControls()
+
+    def _followCaptureReply(self) -> None:
+        """Say what the distributor answered, or that no answer came."""
+        if self.logic is None:
+            return
+        connections = self.logic.connections
+        replies = connections.takeCaptureReplies()
+        if self._captureRequest is None:
+            return
+        requestId, captureId, sentAt = self._captureRequest
+        for reply in replies:
+            if reply.requestId != requestId:
+                continue
+            self._captureRequest = None
+            status = (self.CAPTURE_REQUEST_ACCEPTED_STATUS if reply.state == STATE_ACCEPTED
+                      else self.CAPTURE_REQUEST_SKIPPED_STATUS)
+            self._setStatus(status.format(text=reply.reason or reply.text))
+            return
+        if not connections.hsCubeConnected:
+            why = self.CAPTURE_REPLY_CONNECTION_CLOSED
+        elif time.monotonic() - sentAt >= self.CAPTURE_REPLY_TIMEOUT_SEC:
+            why = self.CAPTURE_REPLY_WITHIN.format(seconds=self.CAPTURE_REPLY_TIMEOUT_SEC)
+        else:
+            return
+        self._captureRequest = None
+        self._setStatus(self.CAPTURE_REQUEST_UNKNOWN_STATUS.format(captureId=captureId, why=why))
 
     def _removeReceivedRunCube(self) -> None:
         if self.logic is None:
@@ -1952,14 +2280,17 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             renderer.AddActor2D(actor)
         return renderer
 
-    def _showWaitingAnnotation(self, sliceWidget) -> bool:
+    def _resultWaitingMessage(self) -> str:
+        """What the empty Tumour Delineation says: what it waits for, or why nothing comes."""
+        return self.SEPARATED_RESULT_MESSAGE if self._separated() else self.WAITING_RESULT_MESSAGE
+
+    def _showWaitingAnnotation(self, sliceWidget, message=None) -> bool:
         renderer = self._sliceViewRenderer(sliceWidget)
         if renderer is None:
             return False
 
         if self._waitingAnnotationActor is None:
             actor = vtk.vtkTextActor()
-            actor.SetInput(self.WAITING_RESULT_MESSAGE)
             actor.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
             actor.SetPosition(0.5, 0.5)
             textProperty = actor.GetTextProperty()
@@ -1968,6 +2299,7 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             textProperty.SetJustificationToCentered()
             textProperty.SetVerticalJustificationToCentered()
             self._waitingAnnotationActor = actor
+        self._waitingAnnotationActor.SetInput(message or self.WAITING_RESULT_MESSAGE)
 
         self._waitingAnnotationRenderer = self._placeAnnotationActor(
             renderer, self._waitingAnnotationActor, self._waitingAnnotationRenderer
@@ -1999,7 +2331,7 @@ class SLIAFlowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._clearSliceLayers(sliceWidget)
 
             if viewName == self.RESULT_VIEW_NAME:
-                if not self._showWaitingAnnotation(sliceWidget):
+                if not self._showWaitingAnnotation(sliceWidget, self._resultWaitingMessage()):
                     return False
             elif viewName in self.RESERVED_PANEL_REASONS:
                 if not self._showPanelMessage(

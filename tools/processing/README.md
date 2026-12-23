@@ -7,10 +7,13 @@ clinically validated.
 | File | What it is |
 | --- | --- |
 | `stratum_processing/distributor.py` | The HS cube distributor (`SLIA-047`) |
+| `stratum_processing/uc2.py` | The UC2 process (`SLIA-048`) |
+| `stratum_processing/child_process.py` | Runs one program with a timeout, for the UC2 process |
 | `stratum_processing/links.py` | One consumer port: its own socket server, one client at a time |
 | `stratum_processing/protocol.py` | Ports, device names, keys and states of the processing contract, version 1.0 |
-| `stratum_processing/shared.py` | Loads SLIAFlow's cube reader and the simulators' transport in place |
+| `stratum_processing/shared.py` | Loads SLIAFlow's non-Slicer modules and the simulators' transport in place |
 | `measure_distributor.py` | The full-size measurement of `SLIA-047` requirement 5 |
+| `check_uc2_process.py` | The end-to-end check of `SLIA-048` with the real UC2 build |
 | `tests/` | `unittest` tests, run by `tests/run_tests.py` |
 
 The contract is `docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md`. Where this
@@ -18,7 +21,8 @@ file and the contract differ, the contract wins.
 
 ## Setup
 
-The distributor needs what the simulators need:
+The distributor needs what the simulators need, and the UC2 process OpenCV too,
+to decode UC2's PNG:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r tools\processing\requirements.txt
@@ -59,8 +63,16 @@ To run it with the stand-in, or against the real app:
 .\scripts\development\run-separated-session.ps1 -RealApp -AppHost <app address>
 ```
 
-The script labels each process's lines, stops both when either exits, and
-stops both with Ctrl+C.
+The script also starts the UC2 process, below, unless `-NoUc2` is given. It
+labels each process's lines, stops them all when one exits, and stops them all
+with Ctrl+C, UC2's own runs among them. The UC2 process is asked first: the
+script closes its standard input, which only the script holds, and waits up to
+`-Uc2StopSec` (20 s) for it to end its run and stop as on Ctrl+C. What still
+runs after that is killed, as the other processes are. If the UC2 process did
+not stop cleanly, the script then runs its `--reclaim-build-lock`, below, for
+the processes it started. `-DistributorArguments` passes options to the
+distributor, such as other ports; `-Uc2Command` gives the UC2 process's
+command and options, and the tests use both.
 
 ### Which bands make a cube
 
@@ -143,6 +155,89 @@ a computer with less free memory, lower the budget with `--byte-budget-mb`.
 A 10 s timeout cut a consumer that had stopped reading without cutting one that
 reads at the measured speed.
 
+## The UC2 process
+
+`ADR-0008` runs UC2's blood-vessel enhancement outside Slicer. The process is
+the one client of the distributor's UC2 port (18953), and serves its status and
+maps to Slicer on 18956. It runs the same staged build and the same
+`SLIAFlowUc2Run` code as Slicer's own run (`docs/development/uc2_local_build.md`),
+with the same lock, so the two never run UC2 at once.
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe -m stratum_processing.uc2
+```
+
+Every line it prints starts with `[uc2]`; UC2's own output follows as
+`uc2_bvmap.exe: ...`. It prints `ready. Press Ctrl+C to stop.` once its result
+port listens, one line per cube received and per run, and, after each map, its
+SHA-256. On `S-N-002-04` the map is
+`605BF532810C85DC8752CB437E842CB1DC044225976CABF3EECC9FE7899E4CCD`, as recorded
+in 2026-10. The hash is that of the PNG bytes the map was decoded from, read
+once under the build lock. `--help` lists the options: other hosts and ports,
+`--build-root`, `--work-root`, `--timeout` (30 s), `--duration` and
+`--stop-on-stdin-close`, which the session script gives.
+
+- Each cube is checked by the rule Slicer applies to its own run on a received
+  cube (`SLIAFlowWorkCube`): a raw uint16 cube is refused, and so is a cube
+  without wavelengths unless it has 109 bands, which are taken to be IUMA's LCTF
+  grid. The refusal is a `failed` status with its reason, before any run.
+- The cube is written as ENVI float32 under
+  `build\uc2-process\received-from-app\`, UC2 runs on it, and the cube's two
+  files are deleted after the run, whatever its result; the empty folder stays.
+  Nothing is written in `input\`: a `--work-root` that resolves into it is
+  refused before anything is written.
+- The work root has one owner. Before writing anything, the process takes an
+  operating-system lock on `.uc2-process.lock` in it, and a second UC2 process
+  given the same work root refuses to start, whatever its ports. Only the owner
+  deletes the cube. Windows releases that lock when the process ends, however
+  it ends; the empty file stays and means nothing on its own.
+- One run at a time, and one cube waiting. A newer cube takes the waiting place,
+  and the cube it displaced is reported `skipped`. A work ID that has already
+  run is not run again: a replay after Slicer or UC2 reconnects to the
+  distributor runs nothing. A `CaptureRequest` gives a new work ID, and so a new
+  run. The process keeps no state between starts: after a restart, the cube the
+  distributor replays runs once more, with a new run ID.
+- Each run sends `running`, then `finished` followed by the map as one
+  `UC2Result` image, RGB uint8, top row first; or `failed` with the reason.
+  Each carries the capture, work and run IDs (contract sections 6 and 8).
+- A run over the timeout is killed and the lock released. Ctrl+C in the
+  process's own window, or its standard input closing when it was started with
+  `--stop-on-stdin-close`, stops it: the thread that starts runs is the only
+  one that cancels them, so a run being launched at that moment is ended too.
+  It kills the run, releases the lock and deletes the cube written for it once
+  UC2's program has ended. A run whose program has just ended is let finish
+  reading its map, which it does under the lock. If the program's end cannot
+  be confirmed, or the worker does not end, the lock and the cube stay, it says
+  so, and it exits 1; the work root stays held until the worker has ended.
+- A kill skips that clean-up: `build\uc2\.uc2-runner.lock` stays, and every
+  later UC2 run, in the process or in Slicer, is refused with the lock's path.
+  The lock names the process that holds it, and UC2's program once started,
+  each by process ID and creation time, so that a reused ID is not taken for
+  them. `--reclaim-build-lock` (with `--build-root` if not the default) deletes
+  it only when neither of them runs, no program runs from the build's
+  `uc2_bvmap.exe` (which also covers a program being started when its owner
+  was killed), and the lock has not changed meanwhile; otherwise it says why
+  the lock stays and exits 1. `--lock-owner PID`, repeated, limits it to locks
+  held by those processes, as the session script does. A lock written by a
+  check script, which names only an ID, is left for you to delete.
+- Slicer may connect at any time. It is sent the last outcome, map included,
+  then the current state.
+
+`check_uc2_process.py` runs the stand-in on `S-N-002-04`, the distributor and
+the UC2 process with the real build, in one process, and reads the result port
+as Slicer does. It exits 0 only if UC2 ran once on the distributor's capture
+ID, the PNG has the recorded SHA-256 and the received map equals the PNG pixel
+for pixel, and the hash the process reported is the PNG's. It needs the UC2
+build and the capture in `input\`.
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe check_uc2_process.py
+```
+
+How the session script stops the UC2 process is checked by the tests, below.
+
 ## Measurements
 
 `measure_distributor.py` sends a capture from `input\` through the stand-in
@@ -224,7 +319,26 @@ cd tools\processing
 
 `test_capture_rule.py` checks the section 5 rule and the band checks on
 SLIAFlow's reader, without sockets except two tests of the reader on 127.0.0.1:
-its handoff, and a message cut off midway. `test_distributor.py` runs the distributor in the test process against
+its handoff, and a message cut off midway. `test_uc2.py` runs the UC2 process in
+the test process, fed by the distributor or a direct cube link, with
+`tests\fake_uc2.py`, run by the `.venv` Python, in place of `uc2_bvmap.exe`: it
+writes a map the test can predict, and can sleep or fail on demand. The
+results are read through the suite's own parser. It also stops the process
+just as a run is launched, starts a second process on the same work root,
+gives a work root in `input\`, and starts the command line as the session
+script does and closes its standard input in the middle of a run. It stops
+the process while a run's end holds the build, just after it took the
+program and while it reads the map; and calls `stop` twice on a worker that
+has not ended. `BuildLockRecoveryTest` checks `--reclaim-build-lock` on
+locks left by processes that ended, held by one that runs, with a recorded
+program that runs, and with a copy of `cmd.exe` running as the build's
+`uc2_bvmap.exe`. `SessionStopTest` runs `run-separated-session.ps1 -RealApp`
+against a test sender, with free ports and the UC2 process as
+`tests\fake_uc2.py --uc2-process` on a temporary build, and kills the
+distributor in the middle of a slow fake run, which ends the session as Ctrl+C
+does: the UC2 process stops by itself, and in a second test, made to ignore
+its standard input, is killed and its lock reclaimed. Both then run UC2 again
+with no cleanup by hand. `test_distributor.py` runs the distributor in the test process against
 a raw sender or the stand-in, with consumers that read the wire through a
 parser of their own, on 127.0.0.1 only; one test drives a single consumer port
 with a client that reads and discards. Their cubes are small placeholder

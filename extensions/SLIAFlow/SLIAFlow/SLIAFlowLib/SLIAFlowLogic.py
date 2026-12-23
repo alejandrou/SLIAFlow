@@ -1,7 +1,6 @@
 import datetime
 import importlib
 import logging
-import os
 import time
 import uuid
 from pathlib import Path
@@ -14,7 +13,6 @@ from slicer.ScriptedLoadableModule import ScriptedLoadableModuleLogic
 from vtk.util import numpy_support
 
 from .SLIAFlowCalibratedCube import (
-    ENVI_DATA_TYPE_FLOAT32,
     CalibratedCube,
     CalibratedCubeError,
     loadCalibratedCube,
@@ -54,12 +52,22 @@ from .SLIAFlowUc1Run import (
     findRepositoryRoot,
 )
 from .SLIAFlowUc2Run import (
-    CALIBRATED_DATA_NAME,
-    CALIBRATED_HEADER_NAME,
     Uc2Build,
     Uc2Run,
     uc2ParametersText,
 )
+from .SLIAFlowWorkCube import (
+    ASSUMED_WAVELENGTHS_TEXT,
+    NO_WAVELENGTHS_REFUSAL,
+    RAW_REFUSAL,
+    removeWorkCube,
+    writeWorkCube,
+)
+
+# SLIA-048: the run and work a map received from the UC2 process came from
+# (contract sections 6 and 8).
+RUN_ID_ATTRIBUTE = "SLIAFlow.RunId"
+WORK_ID_ATTRIBUTE = "SLIAFlow.WorkId"
 
 
 class SLIAFlowLogic(ScriptedLoadableModuleLogic):
@@ -109,18 +117,13 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
     RECEIVED_RUN_RELATIVE_PATH = Path("workspace") / "received-cube"
     # Written when no wavelengths are sent: a 109-band cube is taken to be on
     # IUMA's LCTF grid (ADR-0004 context), and nothing else is assumed.
-    ASSUMED_WAVELENGTHS_TEXT = "460-1000 nm in 5 nm steps (LCTF grid), assumed: the app sends none"
+    # SLIA-048: the rule and the texts are SLIAFlowWorkCube's, shared with the
+    # UC2 process.
+    ASSUMED_WAVELENGTHS_TEXT = ASSUMED_WAVELENGTHS_TEXT
     RAW_PIXEL_TYPE = "raw uint16"
     CALIBRATED_PIXEL_TYPE = "calibrated float32"
-    RECEIVED_RAW_REFUSAL = _(
-        "The cube received from the app is raw uint16 counts. UC1 and the blood-vessel "
-        "enhancement wait for IUMA's calibrated float32 stream: SLIAFlow does no calibration "
-        "of its own."
-    )
-    RECEIVED_NO_WAVELENGTHS_REFUSAL = _(
-        "The cube received from the app has {bands} bands, and the app sends no wavelengths, "
-        "so it is shown but not classified. Only a 109-band cube is taken to be on the LCTF grid."
-    )
+    RECEIVED_RAW_REFUSAL = RAW_REFUSAL
+    RECEIVED_NO_WAVELENGTHS_REFUSAL = NO_WAVELENGTHS_REFUSAL
 
     # SLIA-021: the one map UC2 writes per capture, named as its file.
     VASCULAR_OWNER = "Uc2Output"
@@ -1182,8 +1185,8 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         """Write a received float32 cube where UC1 and UC2 read it, or say why it cannot be.
 
         Owner decision 3 of SLIA-036: one ENVI float32 cube under the names UC2
-        reads, in a gitignored workspace folder that the next one overwrites.
-        Each file is written under a temporary name and renamed into place.
+        reads, in a gitignored workspace folder that the next one overwrites
+        (`SLIAFlowWorkCube`, shared with the UC2 process since SLIA-048).
         """
         values = slicer.util.arrayFromVolume(node)
         if not np.issubdtype(values.dtype, np.floating):
@@ -1192,34 +1195,10 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         if len(wavelengths) != values.shape[0]:
             raise CalibratedCubeError(self.RECEIVED_NO_WAVELENGTHS_REFUSAL.format(
                 bands=values.shape[0]))
-        bands, lines, samples = values.shape
-        folder = self.receivedRunFolder
-        folder.mkdir(parents=True, exist_ok=True)
-        dataPath = folder / CALIBRATED_DATA_NAME
-        headerPath = folder / CALIBRATED_HEADER_NAME
-        partialData = dataPath.with_name(dataPath.name + ".partial")
-        partialHeader = headerPath.with_name(headerPath.name + ".partial")
-        try:
-            np.ascontiguousarray(values, dtype="<f4").tofile(partialData)
-            rows = [", ".join(f"{value:g}" for value in wavelengths[index:index + 6])
-                    for index in range(0, len(wavelengths), 6)]
-            partialHeader.write_text(
-                "ENVI\n"
-                # No semicolon: ENVI readers, SLIAFlow's own included, take
-                # one as the start of a comment. The provenance is on the node.
-                f"description = {{{RECEIVED_CUBE_NAME}, a cube received from the app and written "
-                f"by SLIAFlow for UC1 and UC2. Wavelengths {self.ASSUMED_WAVELENGTHS_TEXT}}}\n"
-                f"samples = {samples}\nlines = {lines}\nbands = {bands}\n"
-                f"header offset = 0\ndata type = {ENVI_DATA_TYPE_FLOAT32}\n"
-                "interleave = bsq\nbyte order = 0\nwavelength units = Nanometers\n"
-                "wavelength = {" + ",\n".join(rows) + "}\n",
-                encoding="ascii", errors="replace")
-            os.replace(partialData, dataPath)
-            os.replace(partialHeader, headerPath)
-        finally:
-            partialData.unlink(missing_ok=True)
-            partialHeader.unlink(missing_ok=True)
-        return loadCalibratedCube(headerPath)
+        return writeWorkCube(
+            self.receivedRunFolder, values, wavelengths,
+            f"{RECEIVED_CUBE_NAME}, a cube received from the app and written by SLIAFlow for "
+            f"UC1 and UC2. Wavelengths {self.ASSUMED_WAVELENGTHS_TEXT}")
 
     def assertReceivedCubeFitsUc1(self, node) -> None:
         """Refuse a received cube larger than UC1 was measured to run, before Capture freezes.
@@ -1232,9 +1211,7 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
 
     def removeReceivedRunCube(self) -> None:
         """Delete the received cube written for a run, if there is one."""
-        folder = self.receivedRunFolder
-        for name in (CALIBRATED_DATA_NAME, CALIBRATED_HEADER_NAME):
-            (folder / name).unlink(missing_ok=True)
+        removeWorkCube(self.receivedRunFolder)
 
     def uc1InputFor(self, cube: CalibratedCube) -> Uc1Input:
         """What UC1 runs on for a given calibrated cube, checked against the band mapping."""
@@ -1266,23 +1243,88 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
         if not captureId:
             raise ValueError(_("A blood-vessel map needs a capture ID."))
         origin, cubeDetail = provenance or (SIMULATED_ORIGIN, None)
+        image = cls._checkedVascularMap(image, cube.lines, cube.samples)
+        fileName = Uc2Build.outputFileName(cube)
+        return cls._replaceVascularMap(image, fileName, {
+            OUTPUT_FILE_ATTRIBUTE: fileName,
+            DATA_ORIGIN_ATTRIBUTE: origin,
+            RECORDED_CASE_ATTRIBUTE: cube.name,
+            SIMULATION_DETAIL_ATTRIBUTE: uc2ResultDetail(cube.name, cubeDetail),
+            UC2_PARAMETERS_ATTRIBUTE: uc2ParametersText(),
+            CAPTURE_ID_ATTRIBUTE: captureId,
+        })
+
+    @classmethod
+    def acceptReceivedVascularMap(cls, outcome, cubeNode):
+        """Put UC2's map, received from the UC2 process, into the module-owned volume (SLIA-048).
+
+        `outcome` is a whole, checked WorkerOutcome (SLIAFlowResults) and
+        `cubeNode` the received cube it is about: the map must have its capture
+        ID and its size. The node keeps the run and work IDs it came with, and
+        names the cube as the cube node does.
+        """
+        refusal = cls.receivedVascularMapRefusal(outcome, cubeNode)
+        if refusal is not None:
+            raise ValueError(refusal)
+        (result,) = outcome.images
+        samples, lines, _bands = cubeNode.GetImageData().GetDimensions()
+        image = cls._checkedVascularMap(result.pixels, lines, samples)
+        cubeDetail = cubeNode.GetAttribute(SIMULATION_DETAIL_ATTRIBUTE)
+        return cls._replaceVascularMap(image, result.outputFile, {
+            OUTPUT_FILE_ATTRIBUTE: result.outputFile,
+            DATA_ORIGIN_ATTRIBUTE: result.dataOrigin,
+            RECORDED_CASE_ATTRIBUTE: RECEIVED_CUBE_NAME,
+            SIMULATION_DETAIL_ATTRIBUTE: uc2ResultDetail(RECEIVED_CUBE_NAME, cubeDetail),
+            UC2_PARAMETERS_ATTRIBUTE: uc2ParametersText(),
+            CAPTURE_ID_ATTRIBUTE: outcome.captureId,
+            RUN_ID_ATTRIBUTE: outcome.runId,
+            WORK_ID_ATTRIBUTE: outcome.workId,
+        })
+
+    @classmethod
+    def receivedVascularMapRefusal(cls, outcome, cubeNode) -> str | None:
+        """Why UC2's received map cannot be shown with `cubeNode`, or None (SLIA-048).
+
+        Asked before the map replaces the one shown, so a map that does not fit
+        never removes a good one.
+        """
+        if cubeNode is None or cubeNode.GetImageData() is None:
+            return _("There is no cube on HS Cube for the map of capture {map}.").format(
+                map=outcome.captureId)
+        cubeCaptureId = cubeNode.GetAttribute(cls.DISTRIBUTOR_CAPTURE_ID_ATTRIBUTE)
+        if outcome.captureId != cubeCaptureId:
+            return _("The map is of capture {map}, not of the cube on HS Cube, {cube}.").format(
+                map=outcome.captureId, cube=cubeCaptureId)
+        if len(outcome.images) != 1:
+            return _("UC2 sent {count} images, not its one map.").format(
+                count=len(outcome.images))
+        samples, lines, _bands = cubeNode.GetImageData().GetDimensions()
+        try:
+            cls._checkedVascularMap(outcome.images[0].pixels, lines, samples)
+        except ValueError as error:
+            return _("The map of run {run} does not fit the cube on HS Cube: {error}").format(
+                run=outcome.runId, error=error)
+        return None
+
+    @classmethod
+    def _checkedVascularMap(cls, image, lines: int, samples: int):
         image = np.asarray(image)
-        expectedShape = (cube.lines, cube.samples, cls.OUTPUT_COMPONENTS)
+        expectedShape = (lines, samples, cls.OUTPUT_COMPONENTS)
         if image.dtype != np.uint8 or image.shape != expectedShape:
             raise ValueError(_("The blood-vessel map is {shape} {dtype}, not {expected} uint8.").format(
                 shape=image.shape, dtype=image.dtype, expected=expectedShape))
-        fileName = Uc2Build.outputFileName(cube)
+        return image
+
+    @classmethod
+    def _replaceVascularMap(cls, image, fileName: str, attributes: dict):
+        """A new map volume with these attributes; the previous one goes once it is complete."""
         node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLVectorVolumeNode")
         try:
             node.SetSaveWithScene(False)
             slicer.util.updateVolumeFromArray(node, np.ascontiguousarray(image[np.newaxis, ...]))
             cls._applyLiveVolumeGeometry(node)
-            node.SetAttribute(OUTPUT_FILE_ATTRIBUTE, fileName)
-            node.SetAttribute(DATA_ORIGIN_ATTRIBUTE, origin)
-            node.SetAttribute(RECORDED_CASE_ATTRIBUTE, cube.name)
-            node.SetAttribute(SIMULATION_DETAIL_ATTRIBUTE, uc2ResultDetail(cube.name, cubeDetail))
-            node.SetAttribute(UC2_PARAMETERS_ATTRIBUTE, uc2ParametersText())
-            node.SetAttribute(CAPTURE_ID_ATTRIBUTE, captureId)
+            for name, value in attributes.items():
+                node.SetAttribute(name, value)
             if node.GetDisplayNode() is None:
                 node.CreateDefaultDisplayNodes()
             displayNode = node.GetDisplayNode()

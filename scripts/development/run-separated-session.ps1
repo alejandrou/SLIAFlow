@@ -12,13 +12,42 @@ param(
     [int]$AppPort = 18946,
 
     # Arguments passed on to the stand-in, for example "--app-header".
-    [string[]]$StandInArguments = @()
+    [string[]]$StandInArguments = @(),
+
+    # Arguments passed on to the distributor, for example its ports:
+    # "--uc2-port","28953". The UC2 process is then told the same port in
+    # -Uc2Command, with --distributor-port.
+    [string[]]$DistributorArguments = @(),
+
+    # Leave the UC2 process out, to stop and start it in a window of its own:
+    # cd tools\processing; ..\..\.venv\Scripts\python.exe -m stratum_processing.uc2
+    [switch]$NoUc2,
+
+    # The Python arguments that start the UC2 process, from tools\processing,
+    # and any of its options. The processing tests give tests\fake_uc2.py
+    # --uc2-process, a slow stand-in for UC2's program, to check the stop below.
+    [string[]]$Uc2Command = @("-m", "stratum_processing.uc2"),
+
+    # How long the UC2 process is given to end its run and stop by itself
+    # before it is killed with the rest.
+    [ValidateRange(1, 300)]
+    [int]$Uc2StopSec = 20
 )
 
-# The separated session of ADR-0008 (SLIA-047): the stand-in for IUMA's app and
-# the HS cube distributor, each in a process of its own, with their lines shown
-# here as they are printed. SLIA-048 and SLIA-049 add UC2 and UC1. Ctrl+C stops
-# the processes this session started, and nothing else.
+# The separated session of ADR-0008: the stand-in for IUMA's app, the HS cube
+# distributor (SLIA-047) and the UC2 process (SLIA-048), each in a process of
+# its own, with their lines shown here as they are printed. SLIA-049 adds UC1.
+# Ctrl+C stops the processes this session started, UC2's own runs among them,
+# and nothing else.
+#
+# The UC2 process is asked to stop first: its standard input, which only this
+# session holds, is closed, and it kills its run, releases build\uc2's lock and
+# deletes the cube it wrote. Only what is still running after $Uc2StopSec s is
+# killed, as every other process is. If the UC2 process had to be killed, or
+# did not stop cleanly, the lock its run left is reclaimed with the UC2
+# process's --reclaim-build-lock, which deletes it only if one of this
+# session's processes held it and neither that process nor any UC2 program
+# of the build still runs.
 
 $ErrorActionPreference = "Stop"
 
@@ -104,7 +133,7 @@ function Stop-ProcessTree {
 }
 
 function Start-SessionProcess {
-    param([string]$Label, [string]$Folder, [string[]]$Arguments)
+    param([string]$Label, [string]$Folder, [string[]]$Arguments, [switch]$StopsOnInputClose)
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $pythonPath
@@ -122,6 +151,9 @@ function Start-SessionProcess {
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
+    # A process that stops when its standard input closes is given a pipe that
+    # only this session can close.
+    $startInfo.RedirectStandardInput = [bool]$StopsOnInputClose
     $startInfo.Environment["PYTHONUNBUFFERED"] = "1"
     $process = [System.Diagnostics.Process]::Start($startInfo)
     $tree[$process.Id] = [pscustomobject]@{ Process = $process; Created = $process.StartTime; Name = "$Label launcher" }
@@ -129,6 +161,8 @@ function Start-SessionProcess {
     return [pscustomobject]@{
         Label = $Label
         Process = $process
+        StopsOnInputClose = [bool]$StopsOnInputClose
+        StoppedCleanly = $false
         Readers = @(
             [pscustomobject]@{ Reader = $process.StandardOutput; Line = $process.StandardOutput.ReadLineAsync() },
             [pscustomobject]@{ Reader = $process.StandardError; Line = $process.StandardError.ReadLineAsync() }
@@ -164,6 +198,63 @@ function Show-Lines {
     return $open
 }
 
+# Asks each process that stops when its standard input closes to stop, and
+# shows its lines until it has, or until $Uc2StopSec s have passed.
+function Stop-SessionsByInput {
+    param($Sessions)
+
+    $asked = @($Sessions | Where-Object { $_.StopsOnInputClose -and -not $_.Process.HasExited })
+    if ($asked.Count -eq 0) {
+        return
+    }
+    foreach ($session in $asked) {
+        Write-Host "[session] Asking the $($session.Label) to stop."
+        try {
+            $session.Process.StandardInput.Close()
+        }
+        catch { }
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds($Uc2StopSec)
+    while ([DateTime]::UtcNow -lt $deadline -and @($asked | Where-Object { -not $_.Process.HasExited }).Count -gt 0) {
+        foreach ($session in $asked) {
+            [void](Show-Lines -Session $session)
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    foreach ($session in $asked) {
+        if ($session.Process.HasExited) {
+            $session.StoppedCleanly = ($session.Process.ExitCode -eq 0)
+            Write-Host "[session] The $($session.Label) stopped by itself with exit code $($session.Process.ExitCode)."
+        }
+        else {
+            Write-Host "[session] WARNING: the $($session.Label) did not stop within $Uc2StopSec s; it is killed with the rest." -ForegroundColor Red
+        }
+    }
+}
+
+# After the kill: reclaims the build lock a UC2 process that did not stop
+# cleanly may have left, if it was one of this session's processes.
+function Restore-Uc2BuildLock {
+    param($Sessions)
+
+    $unclean = @($Sessions | Where-Object { $_.StopsOnInputClose -and -not $_.StoppedCleanly })
+    if ($unclean.Count -eq 0) {
+        return
+    }
+    $owners = @($tree.Keys | ForEach-Object { "--lock-owner"; "$_" })
+    Write-Host "[session] The uc2 did not stop cleanly: reclaiming the build lock its run may have left."
+    Push-Location -LiteralPath (Join-Path $repositoryRoot "tools\processing")
+    try {
+        & $pythonPath @($Uc2Command) "--reclaim-build-lock" @owners 2>&1 | ForEach-Object { Write-Host "$_" }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[session] WARNING: the build lock stays; see the line above." -ForegroundColor Red
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
 $tree = [System.Collections.Generic.Dictionary[int, object]]::new()
 $sessions = [System.Collections.Generic.List[object]]::new()
 $exitCode = 0
@@ -184,8 +275,17 @@ try {
     else {
         Write-Host "[session] -RealApp: IUMA's app is to serve its HS cube port on ${AppHost}:$AppPort."
     }
-    $sessions.Add((Start-SessionProcess -Label "distributor" -Folder "tools\processing" -Arguments @(
-        "-m", "stratum_processing.distributor", "--app-host", $AppHost, "--app-port", "$AppPort")))
+    $sessions.Add((Start-SessionProcess -Label "distributor" -Folder "tools\processing" -Arguments (@(
+        "-m", "stratum_processing.distributor", "--app-host", $AppHost, "--app-port", "$AppPort") + $DistributorArguments)))
+    if (-not $NoUc2) {
+        # It connects to the distributor's UC2 port, 18953, and keeps trying
+        # until the distributor serves it; Slicer reads its maps on 18956.
+        $sessions.Add((Start-SessionProcess -Label "uc2" -Folder "tools\processing" -StopsOnInputClose -Arguments (
+            @($Uc2Command) + @("--stop-on-stdin-close"))))
+    }
+    else {
+        Write-Host "[session] -NoUc2: start the UC2 process in a window of its own."
+    }
     Write-Host "[session] Press Ctrl+C to stop the session."
 
     while ($true) {
@@ -204,10 +304,12 @@ try {
 }
 finally {
     # Also on Ctrl+C, which ends the loop above.
+    Stop-SessionsByInput -Sessions $sessions
     Stop-ProcessTree -Tree $tree
     foreach ($session in $sessions) {
         [void](Show-Lines -Session $session)
     }
+    Restore-Uc2BuildLock -Sessions $sessions
     Write-Host "[session] stopped."
 }
 exit $exitCode

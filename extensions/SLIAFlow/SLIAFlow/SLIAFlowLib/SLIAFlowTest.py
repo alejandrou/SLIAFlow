@@ -6928,3 +6928,672 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
                 widget._deactivatePresentation(restore=True)
                 if int(layoutNode.GetViewArrangement()) != previousLayout:
                     layoutManager.setLayout(previousLayout)
+
+    # ------------------------------------------------------------------
+    # SLIA-048: UC2 as a separate process, its map received and shown
+    # ------------------------------------------------------------------
+
+    UC2_CAPTURE_A = "a" * 32
+    UC2_CAPTURE_B = "b" * 32
+    UC2_RUN_1 = "1" * 32
+    UC2_RUN_2 = "2" * 32
+    UC2_RUN_3 = "3" * 32
+    SEPARATE_PROCESSES = "Separate processes"
+    INSIDE_SLICER = "Inside Slicer"
+    CONTRACT = {"SLIAFlow.ContractVersion": "1.0"}
+
+    def _resultsModule(self):
+        return self._helperModule("SLIAFlowResults")
+
+    @contextlib.contextmanager
+    def _separatedSettings(self, widget, **values):
+        """Separate processes, with these settings, for one test; everything put back after.
+
+        The app's LiveView and Stereo ports are left out unless given.
+        """
+        widget.initializeParameterNode()
+        parameters = widget._parameterNode
+        values.setdefault("processingMode", self.SEPARATE_PROCESSES)
+        values.setdefault("liveViewPort", 0)
+        values.setdefault("stereoPort", 0)
+        names = ("igtlHost", "liveViewPort", "stereoPort", "hsCubePort", "expectedBands",
+                 "processingMode", "uc2Port")
+        previous = {name: getattr(parameters, name) for name in names}
+        connections = widget.logic.connections
+        timings = {name: getattr(connections, name) for name in ("notRunningGraceSec",)}
+        try:
+            for name, value in values.items():
+                if name in timings:
+                    setattr(connections, name, value)
+                else:
+                    setattr(parameters, name, value)
+            widget._refreshConnections()
+            yield parameters
+        finally:
+            if connections.connected:
+                widget._onConnectClicked()
+            widget._forgetReceivedCube()
+            for name, value in timings.items():
+                setattr(connections, name, value)
+            widget.initializeParameterNode()
+            for name, value in previous.items():
+                setattr(widget._parameterNode, name, value)
+            widget._refreshConnections()
+
+    class _LocalServer:
+        """One client at a time on 127.0.0.1: greets each, keeps what it sends, can drop it.
+
+        While `refuseClients` is set, a client is closed as soon as it connects,
+        as a process that is not running would refuse it.
+        """
+
+        def __init__(self, greeting: bytes = b"") -> None:
+            import socket
+
+            self.greeting = greeting
+            self.refuseClients = False
+            self.received = bytearray()
+            self.accepted = 0
+            self._client = None
+            self._lock = threading.Lock()
+            self._stop = threading.Event()
+            self._listener = socket.socket()
+            self._listener.bind(("127.0.0.1", 0))
+            self._listener.listen(1)
+            self._listener.settimeout(0.2)
+            self.port = self._listener.getsockname()[1]
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+
+        def _serve(self) -> None:
+            import socket
+
+            while not self._stop.is_set():
+                try:
+                    client, _address = self._listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                if self.refuseClients:
+                    client.close()
+                    continue
+                client.settimeout(0.2)
+                with self._lock:
+                    self._client = client
+                    self.accepted += 1
+                try:
+                    client.sendall(self.greeting)
+                    while not self._stop.is_set() and self._client is client:
+                        try:
+                            data = client.recv(65536)
+                        except socket.timeout:
+                            continue
+                        if not data:
+                            break
+                        with self._lock:
+                            self.received += data
+                except OSError:
+                    pass
+                with self._lock:
+                    if self._client is client:
+                        self._client = None
+                client.close()
+
+        def send(self, data: bytes) -> None:
+            self._client.sendall(data)
+
+        def dropClient(self) -> None:
+            import socket
+
+            with self._lock:
+                client, self._client = self._client, None
+            if client is not None:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def close(self) -> None:
+            self._stop.set()
+            self.dropClient()
+            self._listener.close()
+            self._thread.join(5.0)
+
+    @contextlib.contextmanager
+    def _localServer(self, greeting: bytes = b""):
+        server = self._LocalServer(greeting)
+        try:
+            yield server
+        finally:
+            server.close()
+
+    def _uc2Status(self, state, *, captureId=None, workId=None, runId=None, reason=None,
+                   runSeconds=None):
+        metadata = dict(self.CONTRACT, **{"SLIAFlow.State": state})
+        for key, value in (("CaptureId", captureId), ("WorkId", workId), ("RunId", runId),
+                           ("Reason", reason), ("RunSeconds", runSeconds)):
+            if value is not None:
+                metadata[f"SLIAFlow.{key}"] = value
+        return self._resultsModule().WorkerStatus("UC2Status", reason or state, metadata)
+
+    @staticmethod
+    def _uc2Pixels(seed, *, lines=3, samples=4):
+        return np.random.default_rng(seed).integers(0, 256, (lines, samples, 3), dtype=np.uint8)
+
+    def _uc2Outcome(self, captureId, pixels, *, runId, workId=None, origin="simulated"):
+        module = self._resultsModule()
+        workId = workId or captureId
+        status = self._uc2Status("finished", captureId=captureId, workId=workId, runId=runId,
+                                 runSeconds="0.5")
+        metadata = dict(self.CONTRACT, **{
+            "SLIAFlow.CaptureId": captureId, "SLIAFlow.WorkId": workId, "SLIAFlow.RunId": runId,
+            "SLIAFlow.DataOrigin": origin, "SLIAFlow.OutputFile": "received-from-app-BVMap.png",
+            "SLIAFlow.OutputIndex": "1", "SLIAFlow.OutputCount": "1"})
+        return module.WorkerOutcome(status, (module.ResultImage("UC2Result", metadata, pixels),))
+
+    def _uc2Failure(self, captureId, reason, *, runId=None):
+        status = self._uc2Status("failed", captureId=captureId, workId=captureId, runId=runId,
+                                 reason=reason, runSeconds="0.1" if runId else None)
+        return self._resultsModule().WorkerOutcome(status)
+
+    def _deliverUc2Events(self, widget, *events):
+        """Hand UC2's events to the widget the way the Connections timer does."""
+        widget.logic.connections._uc2Events += list(events)
+        widget._refreshConnections()
+
+    def _packedResultImage(self, pixels, metadata, *, deviceName="UC2Result", headerVersion=2,
+                           components=3, scalarCode=3, pixelBytes=None) -> bytes:
+        """A result image as the contract's section 6 has it, packed from the OpenIGTLink layout."""
+        import struct
+
+        pixels = np.asarray(pixels)
+        lines, samples = pixels.shape[:2]
+        if pixelBytes is None:
+            pixelBytes = pixels.tobytes()
+        content = struct.pack(
+            "> H B B B B 3H 12f 3H 3H", 1, components, scalarCode, 2, 2,
+            samples, lines, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+            0, 0, 0, samples, lines, 1) + pixelBytes
+        if headerVersion >= 2:
+            entries = b"".join(struct.pack("> H H I", len(key.encode()), 3, len(value.encode()))
+                               for key, value in metadata.items())
+            metadataHeader = struct.pack("> H", len(metadata)) + entries
+            metadataBody = b"".join(key.encode() + value.encode()
+                                    for key, value in metadata.items())
+            body = (struct.pack("> H H I I", 12, len(metadataHeader), len(metadataBody), 0)
+                    + content + metadataHeader + metadataBody)
+        else:
+            body = content
+        header = struct.pack("> H 12s 20s I I Q Q", headerVersion, b"IMAGE", deviceName.encode(),
+                             0, 0, len(body), self._bitwiseCrc64(body))
+        return header + body
+
+    def _assertUc2MapShown(self, widget, captureId, runId, pixels):
+        node = widget.logic.vascularMapNode()
+        self.assertIsNotNone(node, f"No map; status: {widget.ui.vascularStatusLabel.text}")
+        self.assertEqual(node.GetAttribute("SLIAFlow.CaptureId"), captureId)
+        self.assertEqual(node.GetAttribute("SLIAFlow.RunId"), runId)
+        self.assertEqual(node.GetAttribute("SLIAFlow.RecordedCase"), "received-from-app")
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(node)[0], pixels)
+        self.assertIs(widget._vascularMapNode(), node)
+
+    def test_inSlicerProcessingHasNoUc2Row(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        widget.initializeParameterNode()
+        with self._separatedSettings(widget, processingMode=self.INSIDE_SLICER, hsCubePort=18946,
+                                     liveViewPort=18944, stereoPort=18945) as parameters:
+            self.assertEqual([row["channel"] for row in self._connectionRows(widget)],
+                             ["LiveView", "Stereo", "HS Cube"])
+            self.assertIsNone(widget.logic.connections.uc2Row())
+            self.assertFalse(widget.ui.captureAvailabilityLabel.visible)
+            self.assertEqual(widget.ui.processingModeSelector.currentText, self.INSIDE_SLICER)
+            self.assertEqual(parameters.uc2Port, 18956)
+            # Only the app's ports have a listed connector, either way of running.
+            parameters.processingMode = self.SEPARATE_PROCESSES
+            widget._refreshConnections()
+            rows = self._connectionRows(widget)
+            self.assertEqual([row["channel"] for row in rows],
+                             ["LiveView", "Stereo", "HS Cube", "UC2"])
+            self.assertEqual(rows[-1]["port"], "18956")
+            self.assertEqual(rows[-1]["state"], "Not connected")
+            names = [node.GetName() for node in widget.logic.connections.connectorNodes()]
+            self.assertEqual(len(names), 3, names)
+            self.assertFalse(any("UC2" in name for name in names), names)
+            parameters.processingMode = self.INSIDE_SLICER
+            widget._refreshConnections()
+            self.assertEqual([row["channel"] for row in self._connectionRows(widget)],
+                             ["LiveView", "Stereo", "HS Cube"])
+            self.assertIn("Press Capture", widget.ui.vascularStatusLabel.text)
+
+    def test_uc2MapIsShownOnlyWithItsOwnCube(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        mapA, mapB, lateA = self._uc2Pixels(1), self._uc2Pixels(2), self._uc2Pixels(3)
+        with self._separatedSettings(widget):
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5), simulated=True, captureId=self.UC2_CAPTURE_A))
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, mapA,
+                                                            runId=self.UC2_RUN_1))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, mapA)
+            self.assertIn("Not validated", widget.ui.vascularStatusLabel.text)
+
+            # A new cube takes the map down until its own arrives.
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5, shift=1.0), simulated=True,
+                captureId=self.UC2_CAPTURE_B))
+            self.assertIsNone(widget.logic.vascularMapNode())
+            # A late map of the first cube is not shown with the second.
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, lateA,
+                                                            runId=self.UC2_RUN_2))
+            self.assertIsNone(widget.logic.vascularMapNode())
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_B, mapB,
+                                                            runId=self.UC2_RUN_3))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_B, self.UC2_RUN_3, mapB)
+            # The same outcome again, as after a reconnection, changes nothing.
+            node = widget.logic.vascularMapNode()
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_B, mapB,
+                                                            runId=self.UC2_RUN_3))
+            self.assertIs(widget.logic.vascularMapNode(), node)
+
+    def test_uc2MapBeforeItsCubeWaitsForIt(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        early = self._uc2Pixels(4)
+        with self._separatedSettings(widget):
+            self._deliverUc2Events(widget, self._uc2Status("running", captureId=self.UC2_CAPTURE_A,
+                                                           workId=self.UC2_CAPTURE_A,
+                                                           runId=self.UC2_RUN_1),
+                                   self._uc2Outcome(self.UC2_CAPTURE_A, early,
+                                                    runId=self.UC2_RUN_1))
+            self.assertIsNone(widget.logic.vascularMapNode())
+            self.assertNotIn("Computing", widget.ui.vascularStatusLabel.text)
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5), simulated=True, captureId=self.UC2_CAPTURE_A))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, early)
+            node = widget.logic.vascularMapNode()
+            self.assertEqual(node.GetAttribute("SLIAFlow.DataOrigin"), "simulated")
+            self.assertIn("real UC2 blood-vessel enhancement",
+                          node.GetAttribute("SLIAFlow.SimulationDetail"))
+            self.assertEqual(node.GetAttribute("SLIAFlow.WorkId"), self.UC2_CAPTURE_A)
+
+    def test_uc2FailureReasonIsOnThePanel(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        reason = ("The cube received from the app is raw uint16 counts, and UC2 needs a "
+                  "calibrated float32 cube.")
+        with self._separatedSettings(widget):
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._rawCubeValues(5), captureId=self.UC2_CAPTURE_A))
+            self._deliverUc2Events(widget, self._uc2Status(
+                "running", captureId=self.UC2_CAPTURE_A, workId=self.UC2_CAPTURE_A,
+                runId=self.UC2_RUN_1))
+            self.assertIn("Computing", widget.ui.vascularStatusLabel.text)
+            self._deliverUc2Events(widget, self._uc2Failure(self.UC2_CAPTURE_A, reason))
+            self.assertIsNone(widget.logic.vascularMapNode())
+            status = widget.ui.vascularStatusLabel.text
+            self.assertIn("failed", status)
+            self.assertIn(reason, status)
+            # The next cube, and its map, clear the failure.
+            pixels = self._uc2Pixels(5)
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5), captureId=self.UC2_CAPTURE_B))
+            self.assertNotIn(reason, widget.ui.vascularStatusLabel.text)
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_B, pixels,
+                                                            runId=self.UC2_RUN_2))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_B, self.UC2_RUN_2, pixels)
+
+    def test_uc2FailureMarksTheMapPrevious(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        pixels = self._uc2Pixels(6)
+        reason = "UC2 ran longer than 60 s and was stopped."
+        with self._separatedSettings(widget):
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5), captureId=self.UC2_CAPTURE_A))
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, pixels,
+                                                            runId=self.UC2_RUN_1))
+            self._deliverUc2Events(widget, self._uc2Failure(self.UC2_CAPTURE_A, reason,
+                                                            runId=self.UC2_RUN_2))
+            # The map stays, said to be from an earlier run, with the reason.
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, pixels)
+            status = widget.ui.vascularStatusLabel.text
+            self.assertIn("Previous map", status)
+            self.assertIn(reason, status)
+            if slicer.app.layoutManager() is not None and widget._activatePresentation():
+                try:
+                    widget._showVascularMap()
+                    self.assertTrue(widget.panelCaption(widget.VASCULAR_VIEW_NAME).startswith(
+                        widget.VASCULAR_PREVIOUS_CAPTION))
+                finally:
+                    widget._deactivatePresentation(restore=True)
+            # A later success on the same capture is current again.
+            newer = self._uc2Pixels(7)
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, newer,
+                                                            runId=self.UC2_RUN_3))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_3, newer)
+            self.assertNotIn("Previous map", widget.ui.vascularStatusLabel.text)
+
+    def test_uc2InvalidReplacementKeepsTheValidMap(self) -> None:
+        """A rerun's map that cannot be shown leaves the valid one, and says why, until replaced."""
+        from unittest import mock
+
+        _, widget = self._moduleRepresentationAndWidget()
+        pixels, newer = self._uc2Pixels(8), self._uc2Pixels(10)
+        wrongSize = self._uc2Pixels(9, lines=4, samples=3)
+        with self._separatedSettings(widget):
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5), captureId=self.UC2_CAPTURE_A))
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, pixels,
+                                                            runId=self.UC2_RUN_1))
+            node = widget.logic.vascularMapNode()
+            # A rerun of the same capture whose map is not the cube's size.
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, wrongSize,
+                                                            runId=self.UC2_RUN_2))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, pixels)
+            self.assertIs(widget.logic.vascularMapNode(), node)
+            status = widget.ui.vascularStatusLabel.text
+            self.assertIn("Previous map", status)
+            self.assertIn("does not fit", status)
+            # What UC2 does next does not take the reason away.
+            self._deliverUc2Events(widget, self._uc2Status("waiting"))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, pixels)
+            self.assertIn("does not fit", widget.ui.vascularStatusLabel.text)
+            # A map that fits but cannot be put in the scene leaves the valid one too.
+            with mock.patch.object(widget.logic, "acceptReceivedVascularMap",
+                                   side_effect=RuntimeError("no room in the scene")):
+                self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, newer,
+                                                                runId=self.UC2_RUN_3))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, pixels)
+            self.assertIn("no room in the scene", widget.ui.vascularStatusLabel.text)
+            # A valid replacement is shown, and the reason goes.
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, newer,
+                                                            runId="4" * 32))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, "4" * 32, newer)
+            status = widget.ui.vascularStatusLabel.text
+            self.assertNotIn("Previous map", status)
+            self.assertNotIn("no room in the scene", status)
+
+    def test_uc2FailedInstallInOnePollKeepsTheInstalledMap(self) -> None:
+        """Two maps in one poll, the newest not installable: the map in the scene stays.
+
+        The one between them was never installed, so it is not what is shown instead.
+        """
+        from unittest import mock
+
+        _, widget = self._moduleRepresentationAndWidget()
+        pixels, between, newest = self._uc2Pixels(8), self._uc2Pixels(10), self._uc2Pixels(12)
+        with self._separatedSettings(widget):
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5), captureId=self.UC2_CAPTURE_A))
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, pixels,
+                                                            runId=self.UC2_RUN_1))
+            node = widget.logic.vascularMapNode()
+            with mock.patch.object(widget.logic, "acceptReceivedVascularMap",
+                                   side_effect=RuntimeError("no room in the scene")) as accept:
+                self._deliverUc2Events(
+                    widget,
+                    self._uc2Outcome(self.UC2_CAPTURE_A, between, runId=self.UC2_RUN_2),
+                    self._uc2Outcome(self.UC2_CAPTURE_A, newest, runId=self.UC2_RUN_3))
+            self.assertEqual(accept.call_count, 1)
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, pixels)
+            self.assertIs(widget.logic.vascularMapNode(), node)
+            status = widget.ui.vascularStatusLabel.text
+            self.assertIn("Previous map", status)
+            self.assertIn("no room in the scene", status)
+            # A later valid map is shown.
+            self._deliverUc2Events(widget, self._uc2Outcome(self.UC2_CAPTURE_A, newest,
+                                                            runId="4" * 32))
+            self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, "4" * 32, newest)
+
+    def test_uc2LinkLostIsShownAndRecovers(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        greeting = self._packedString("UC2 is waiting for a cube.", deviceName="UC2Status",
+                                      metadata=dict(self.CONTRACT, **{"SLIAFlow.State": "waiting"}))
+        with self._localServer(greeting) as server, self._separatedSettings(
+                widget, hsCubePort=0, uc2Port=server.port, notRunningGraceSec=0.5):
+            widget._onConnectClicked()
+
+            def uc2State():
+                row = self._rowFor(widget, "UC2")
+                return row["state"] if row else None
+
+            self.assertTrue(self._waitInTheEventLoop(lambda: uc2State() == "Connected",
+                                                     self.CONNECTION_TIMEOUT_SEC, 100),
+                            f"UC2 did not connect: {self._connectionRows(widget)}")
+            self.assertIn("UC2 is waiting for a cube.", self._rowFor(widget, "UC2")["lastMessage"])
+            self.assertNotIn("UC2 is not connected", widget.ui.vascularStatusLabel.text)
+            self.assertNotIn("lost", widget.ui.vascularStatusLabel.text)
+
+            # The process stops: the row and the Status panel say so.
+            server.refuseClients = True
+            server.dropClient()
+            self.assertTrue(self._waitInTheEventLoop(
+                lambda: "lost" in widget.ui.vascularStatusLabel.text,
+                self.CONNECTION_TIMEOUT_SEC, 100),
+                f"The loss was not shown: {widget.ui.vascularStatusLabel.text!r}")
+            self.assertTrue(self._waitInTheEventLoop(
+                lambda: uc2State() == "UC2 not running", self.CONNECTION_TIMEOUT_SEC, 100),
+                f"The row does not say UC2 is not running: {self._connectionRows(widget)}")
+            self.assertIn("Nothing answers on", widget.ui.vascularStatusLabel.text)
+
+            # It is back: the reader connects again by itself.
+            server.refuseClients = False
+            self.assertTrue(self._waitInTheEventLoop(
+                lambda: uc2State() == "Connected" and server.accepted >= 2,
+                self.CONNECTION_TIMEOUT_SEC, 100),
+                f"UC2 did not reconnect: {self._connectionRows(widget)}")
+            self.assertTrue(self._waitInTheEventLoop(
+                lambda: "lost" not in widget.ui.vascularStatusLabel.text, 2.0, 100),
+                widget.ui.vascularStatusLabel.text)
+
+    def _distributorGreeting(self) -> bytes:
+        return self._packedString("Connected to the app; waiting for a cube.",
+                                  deviceName="DistributorStatus",
+                                  metadata=dict(self.CONTRACT, **{"SLIAFlow.State": "waiting"}))
+
+    def _sentStrings(self, data: bytes) -> list:
+        """The STRING messages in what Slicer sent, read as the reader reads them."""
+        module = self._receivedCubeModule()
+        messages, offset = [], 0
+        while offset + 58 <= len(data):
+            header = module.parseHeader(data[offset:offset + 58])
+            body = data[offset + 58:offset + 58 + header.bodySize]
+            messages.append(module.parseStringMessage(header, body))
+            offset += 58 + header.bodySize
+        return messages
+
+    def test_separatedCaptureSendsOneRequest(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        with self._localServer(self._distributorGreeting()) as server, self._separatedSettings(
+                widget, hsCubePort=server.port, uc2Port=0):
+            widget._onConnectClicked()
+            self.assertTrue(self._waitInTheEventLoop(
+                lambda: widget.logic.connections.distributorConnected,
+                self.CONNECTION_TIMEOUT_SEC, 100), "The distributor's status did not arrive")
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5), captureId=self.UC2_CAPTURE_A))
+            self.assertTrue(widget.ui.captureButton.enabled,
+                            widget.ui.captureAvailabilityLabel.text)
+            captures = widget.logic.capturesDirectory
+            before = set(captures.glob("*")) if captures.exists() else set()
+
+            widget._onCaptureClicked()
+            self.assertTrue(self._waitInTheEventLoop(lambda: len(server.received) > 58, 5.0, 50))
+            # A second press while unanswered sends nothing.
+            widget._onCaptureClicked()
+            time.sleep(0.2)
+            (request,) = self._sentStrings(bytes(server.received))
+            self.assertEqual(request.deviceName, "CaptureRequest")
+            self.assertEqual(request.metadata["SLIAFlow.CaptureId"], self.UC2_CAPTURE_A)
+            self.assertEqual(request.metadata["SLIAFlow.ContractVersion"], "1.0")
+            requestId = request.metadata["SLIAFlow.RequestId"]
+            self.assertTrue(self._receivedCubeModule().isContractId(requestId), requestId)
+            # Nothing is frozen, saved or run in Slicer.
+            self.assertFalse(widget.captureInProgress)
+            self.assertFalse(widget.liveViewFrozen)
+            self.assertFalse(widget.ui.captureButton.enabled)
+            self.assertEqual(widget.ui.captureAvailabilityLabel.text,
+                             widget.CAPTURE_REQUEST_PENDING)
+
+            text = f"Capture {self.UC2_CAPTURE_A} is offered again to UC1 and UC2."
+            server.send(self._packedString(text, deviceName="CaptureReply", metadata=dict(
+                self.CONTRACT, **{"SLIAFlow.State": "accepted",
+                                  "SLIAFlow.CaptureId": self.UC2_CAPTURE_A,
+                                  "SLIAFlow.RequestId": requestId})))
+            self.assertTrue(self._waitInTheEventLoop(
+                lambda: "accepted" in widget.ui.statusLabel.text, 5.0, 100),
+                widget.ui.statusLabel.text)
+            self.assertIn(text, widget.ui.statusLabel.text)
+            self.assertTrue(widget.ui.captureButton.enabled)
+            self.assertEqual(len(self._sentStrings(bytes(server.received))), 1)
+            after = set(captures.glob("*")) if captures.exists() else set()
+            self.assertEqual(after, before, "Capture saved a file")
+
+    def test_separatedCaptureIsDisabledWithTheReason(self) -> None:
+        _, widget = self._moduleRepresentationAndWidget()
+        label = widget.ui.captureAvailabilityLabel
+        with self._localServer(self._distributorGreeting()) as server, self._separatedSettings(
+                widget, hsCubePort=server.port, uc2Port=0):
+            self.assertFalse(widget.ui.captureButton.enabled)
+            self.assertEqual(label.text, widget.CAPTURE_NEEDS_DISTRIBUTOR)
+            self.assertFalse(widget.ui.cubeSourceSelector.enabled)
+            widget._onConnectClicked()
+            self.assertTrue(self._waitInTheEventLoop(
+                lambda: label.text == widget.CAPTURE_NEEDS_DISTRIBUTED_CUBE,
+                self.CONNECTION_TIMEOUT_SEC, 100), label.text)
+            self.assertFalse(widget.ui.captureButton.enabled)
+            # A cube that did not come through the distributor cannot be asked for again.
+            self._deliverReceivedCube(widget, self._receivedCube(self._floatCubeValues(5)))
+            self.assertEqual(label.text, widget.CAPTURE_NEEDS_DISTRIBUTED_CUBE)
+            self._deliverReceivedCube(widget, self._receivedCube(
+                self._floatCubeValues(5, shift=1.0), captureId=self.UC2_CAPTURE_A))
+            self.assertTrue(widget.ui.captureButton.enabled, label.text)
+            self.assertEqual(label.text, "")
+
+            # No reply in time: unknown, and Capture is available again.
+            widget.CAPTURE_REPLY_TIMEOUT_SEC = 0.5
+            try:
+                widget._onCaptureClicked()
+                self.assertEqual(label.text, widget.CAPTURE_REQUEST_PENDING)
+                self.assertTrue(self._waitInTheEventLoop(
+                    lambda: "unknown" in widget.ui.statusLabel.text, 5.0, 100),
+                    widget.ui.statusLabel.text)
+                self.assertIn("within 0.5 s", widget.ui.statusLabel.text)
+                self.assertTrue(widget.ui.captureButton.enabled, label.text)
+            finally:
+                del widget.CAPTURE_REPLY_TIMEOUT_SEC
+
+            # A reply lost to a disconnection is unknown too.
+            widget._onCaptureClicked()
+            widget._onConnectClicked()
+            self.assertIn("unknown", widget.ui.statusLabel.text)
+            self.assertIn("before the HS Cube connection closed", widget.ui.statusLabel.text)
+            self.assertEqual(label.text, widget.CAPTURE_NEEDS_DISTRIBUTOR)
+
+    def test_resultImageIsParsedAndChecked(self) -> None:
+        module = self._resultsModule()
+        received = self._receivedCubeModule()
+        pixels = self._uc2Pixels(8, lines=5, samples=7)
+        metadata = dict(self.CONTRACT, **{
+            "SLIAFlow.CaptureId": self.UC2_CAPTURE_A, "SLIAFlow.WorkId": self.UC2_CAPTURE_A,
+            "SLIAFlow.RunId": self.UC2_RUN_1, "SLIAFlow.DataOrigin": "received",
+            "SLIAFlow.OutputFile": "received-from-app-BVMap.png", "SLIAFlow.OutputIndex": "1",
+            "SLIAFlow.OutputCount": "1"})
+
+        def parsed(packed):
+            return module.parseResultImage(received.parseHeader(packed[:58]), packed[58:],
+                                           "UC2Result")
+
+        image = parsed(self._packedResultImage(pixels, metadata))
+        # Row 0 is the top of the picture, as UC2 wrote it.
+        np.testing.assert_array_equal(image.pixels, pixels)
+        self.assertEqual((image.captureId, image.runId, image.outputIndex, image.outputCount),
+                         (self.UC2_CAPTURE_A, self.UC2_RUN_1, 1, 1))
+        self.assertIsNone(module.uc2BundleRefusal((image,)))
+
+        def without(key):
+            return {name: value for name, value in metadata.items() if name != key}
+
+        for defect, packing, fragment in (
+            ("one component", {"components": 1, "pixelBytes": pixels[..., 0].tobytes()},
+             "not RGB uint8"),
+            ("float pixels", {"scalarCode": 10}, "not RGB uint8"),
+            ("pixels short", {"pixelBytes": pixels.tobytes()[:-3]}, "bytes of pixels"),
+            ("another device", {"deviceName": "UC1Result"}, "not UC2Result"),
+            ("header version 1", {"headerVersion": 1}, "header version 1"),
+            ("no run ID", {"metadata": without("SLIAFlow.RunId")}, "no SLIAFlow.RunId"),
+            ("output 2 of 1", {"metadata": dict(metadata, **{"SLIAFlow.OutputIndex": "2"})},
+             "output 2 of 1"),
+            ("unknown origin", {"metadata": dict(metadata, **{"SLIAFlow.DataOrigin": "live"})},
+             "data origin"),
+            ("no contract version", {"metadata": without("SLIAFlow.ContractVersion")},
+             "no contract version"),
+        ):
+            with self.subTest(defect=defect):
+                packing = dict(packing)
+                values = packing.pop("metadata", metadata)
+                with self.assertRaises(received.RefusedMessage) as raised:
+                    parsed(self._packedResultImage(pixels, values, **packing))
+                self.assertIn(fragment, str(raised.exception))
+        other = parsed(self._packedResultImage(pixels, dict(
+            metadata, **{"SLIAFlow.OutputFile": "received-from-app-other.png"})))
+        self.assertIn("-BVMap.png", module.uc2BundleRefusal((other,)))
+
+    def test_resultStatusIsChecked(self) -> None:
+        module = self._resultsModule()
+        received = self._receivedCubeModule()
+
+        def parsed(metadata, deviceName="UC2Status"):
+            packed = self._packedString("status", deviceName=deviceName,
+                                        metadata=dict(self.CONTRACT, **metadata))
+            message = received.parseStringMessage(received.parseHeader(packed[:58]), packed[58:])
+            return module.parseWorkerStatus(message, "UC2Status")
+
+        ids = {"SLIAFlow.CaptureId": self.UC2_CAPTURE_A, "SLIAFlow.WorkId": self.UC2_CAPTURE_A}
+        run = dict(ids, **{"SLIAFlow.RunId": self.UC2_RUN_1})
+        self.assertEqual(parsed({"SLIAFlow.State": "waiting"}).state, "waiting")
+        self.assertEqual(parsed(dict(run, **{"SLIAFlow.State": "running"})).runId, self.UC2_RUN_1)
+        finished = parsed(dict(run, **{"SLIAFlow.State": "finished",
+                                       "SLIAFlow.RunSeconds": "0.7"}))
+        self.assertAlmostEqual(finished.runSeconds, 0.7)
+        # A refusal before a run starts has no run ID and no time.
+        refused = parsed(dict(ids, **{"SLIAFlow.State": "failed", "SLIAFlow.Reason": "raw"}))
+        self.assertIsNone(refused.runId)
+        self.assertEqual(refused.reason, "raw")
+        for defect, metadata, deviceName, fragment in (
+            ("unknown state", {"SLIAFlow.State": "done"}, "UC2Status", "state 'done'"),
+            ("running without run ID", dict(ids, **{"SLIAFlow.State": "running"}), "UC2Status",
+             "no SLIAFlow.RunId"),
+            ("finished without time", dict(run, **{"SLIAFlow.State": "finished"}), "UC2Status",
+             "no SLIAFlow.RunSeconds"),
+            ("failed run without time", dict(run, **{"SLIAFlow.State": "failed"}), "UC2Status",
+             "no SLIAFlow.RunSeconds"),
+            ("negative time", dict(run, **{"SLIAFlow.State": "finished",
+                                           "SLIAFlow.RunSeconds": "-1"}), "UC2Status",
+             "SLIAFlow.RunSeconds '-1'"),
+            ("bad capture ID", {"SLIAFlow.State": "running", "SLIAFlow.CaptureId": "A1",
+                                "SLIAFlow.WorkId": self.UC2_CAPTURE_A,
+                                "SLIAFlow.RunId": self.UC2_RUN_1}, "UC2Status", "A1"),
+            ("another device", {"SLIAFlow.State": "waiting"}, "UC1Status", "not UC2Status"),
+        ):
+            with self.subTest(defect=defect):
+                with self.assertRaises(received.RefusedMessage) as raised:
+                    parsed(metadata, deviceName)
+                self.assertIn(fragment, str(raised.exception))
+
+    def test_uc2MapDecodersAgree(self) -> None:
+        """The UC2 process decodes UC2's PNG with OpenCV, Slicer with VTK: the same pixels."""
+        try:
+            import cv2
+        except ImportError:
+            self.skipTest("OpenCV is not installed in this Slicer (Install Camera Support); "
+                          "check_uc2_process.py and manual step 4 compare the decoders.")
+        uc2Run = self._helperModule("SLIAFlowUc2Run")
+        pixels = self._uc2Pixels(9, lines=37, samples=53)
+        with self._fixtureDirectory() as folder:
+            path = folder / "received-from-app-BVMap.png"
+            # Written by OpenCV, as UC2 writes it: BGR in memory.
+            self.assertTrue(cv2.imwrite(str(path), np.ascontiguousarray(pixels[..., ::-1])))
+            fromVtk = uc2Run.decodePngWithVtk(path.read_bytes(), path.name)
+            encoded = np.fromfile(str(path), dtype=np.uint8)
+            fromOpenCv = cv2.cvtColor(cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED),
+                                      cv2.COLOR_BGR2RGB)
+        np.testing.assert_array_equal(fromVtk, pixels)
+        np.testing.assert_array_equal(fromOpenCv, pixels)

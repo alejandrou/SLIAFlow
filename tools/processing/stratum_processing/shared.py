@@ -2,10 +2,14 @@
 
 There is one reader of the app's HS cube stream, `SLIAFlowReceivedCube` in
 SLIAFlowLib, and one sender, `stratum_sim.igtl_transport`. Neither is copied
-here (SLIA-047 requirement 2). SLIAFlowLib's `__init__` imports Slicer, so the
-package is registered without running it, as `scripts/development/check-captures.py`
-does, and only `SLIAFlowReceivedCube`, which needs nothing from Slicer, is
-imported from it. `tools/simulators` is put on the path for `stratum_sim`.
+here (SLIA-047 requirement 2). The same holds for UC2's run and its checks
+(`SLIAFlowUc2Run`, `SLIAFlowUc1Run`), the rule that makes a received cube
+runnable (`SLIAFlowWorkCube`) and the result link's messages (`SLIAFlowResults`),
+which the UC2 process uses (SLIA-048). SLIAFlowLib's `__init__` imports Slicer,
+so the package is registered without running it, as
+`scripts/development/check-captures.py` does, and only modules that need
+nothing from Slicer are imported from it. `tools/simulators` is put on the path
+for `stratum_sim`.
 
 Both are found by their place in the repository: moving either breaks this
 module, and every processing test fails on its import.
@@ -29,6 +33,11 @@ if str(SIMULATORS_ROOT) not in sys.path:
     sys.path.insert(0, str(SIMULATORS_ROOT))
 
 from SLIAFlowLib import SLIAFlowReceivedCube as receivedCube  # noqa: E402
+from SLIAFlowLib import SLIAFlowResults as results  # noqa: E402
+from SLIAFlowLib import SLIAFlowUc1Run as uc1Run  # noqa: E402
+from SLIAFlowLib import SLIAFlowUc2Run as uc2Run  # noqa: E402
+from SLIAFlowLib import SLIAFlowWorkCube as workCube  # noqa: E402
 from stratum_sim import contract, igtl_transport  # noqa: E402
 
-__all__ = ["REPOSITORY_ROOT", "contract", "igtl_transport", "receivedCube"]
+__all__ = ["REPOSITORY_ROOT", "contract", "igtl_transport", "receivedCube", "results", "uc1Run",
+           "uc2Run", "workCube"]

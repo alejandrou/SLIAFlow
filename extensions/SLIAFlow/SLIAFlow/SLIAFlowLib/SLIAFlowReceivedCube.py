@@ -814,6 +814,7 @@ class HsCubeReader:
         self._clock = clock
         self._assembler = CubeAssembler(allocate, idleSec)
         self._lock = threading.Lock()
+        self._sendLock = threading.Lock()
         self._stopRequested = threading.Event()
         self._thread: threading.Thread | None = None
         self._socket: socket.socket | None = None
@@ -852,6 +853,22 @@ class HsCubeReader:
             self._completed = None
             self._messages = []
         self._setState(STATE_OFF)
+
+    def send(self, data: bytes) -> bool:
+        """Send a whole message on the connection; False when there is none or it failed.
+
+        Slicer's capture request to the distributor goes on this socket
+        (contract section 9, SLIA-048). Nothing is sent to the app itself.
+        """
+        sock = self._socket
+        if sock is None or self._state != STATE_CONNECTED:
+            return False
+        with self._sendLock:
+            try:
+                sock.sendall(data)
+            except OSError:
+                return False
+        return True
 
     def poll(self) -> ReaderUpdate:
         """What happened since the last poll. Called on the main thread."""

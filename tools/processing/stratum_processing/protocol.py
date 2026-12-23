@@ -7,7 +7,7 @@ that one name is never spelled twice.
 
 from __future__ import annotations
 
-from .shared import receivedCube
+from .shared import receivedCube, results
 
 CONTRACT_VERSION = "1.0"
 
@@ -16,6 +16,8 @@ APP_CUBE_PORT = 18946
 SLICER_PORT = 18951
 UC1_PORT = 18952
 UC2_PORT = 18953
+# UC2's own port, which Slicer reads (SLIA-048).
+UC2_RESULT_PORT = results.UC2_PORT
 DEFAULT_HOST = "127.0.0.1"
 
 # The consumers, as `SLIAFlow.Consumer` names them.
@@ -29,6 +31,8 @@ CUBE_DEVICE_NAME = "HsCube"
 STATUS_DEVICE_NAME = "DistributorStatus"
 REQUEST_DEVICE_NAME = "CaptureRequest"
 REPLY_DEVICE_NAME = "CaptureReply"
+UC2_STATUS_DEVICE_NAME = results.UC2_STATUS_DEVICE
+UC2_RESULT_DEVICE_NAME = results.UC2_RESULT_DEVICE
 
 # Section 2: metadata keys.
 CONTRACT_VERSION_KEY = receivedCube.CONTRACT_VERSION_KEY
@@ -43,6 +47,11 @@ CONSUMER_KEY = "SLIAFlow.Consumer"
 REQUEST_ID_KEY = "SLIAFlow.RequestId"
 STATE_KEY = "SLIAFlow.State"
 REASON_KEY = "SLIAFlow.Reason"
+RUN_ID_KEY = results.RUN_ID_KEY
+RUN_SECONDS_KEY = results.RUN_SECONDS_KEY
+OUTPUT_FILE_KEY = results.OUTPUT_FILE_KEY
+OUTPUT_INDEX_KEY = results.OUTPUT_INDEX_KEY
+OUTPUT_COUNT_KEY = results.OUTPUT_COUNT_KEY
 
 # Section 14: the origin of a cube whose sender declared none.
 RECEIVED_ORIGIN = "received"
@@ -52,6 +61,9 @@ STATE_WAITING = "waiting"
 STATE_RECEIVING = "receiving"
 STATE_SKIPPED = "skipped"
 STATE_ACCEPTED = "accepted"
+STATE_RUNNING = results.STATE_RUNNING
+STATE_FINISHED = results.STATE_FINISHED
+STATE_FAILED = results.STATE_FAILED
 
 
 def bandMetadata(cube, captureId: str, bandIndex: int, workId: str | None) -> dict[str, str]:
@@ -81,10 +93,13 @@ def bandMetadata(cube, captureId: str, bandIndex: int, workId: str | None) -> di
 
 
 def statusMetadata(state: str, reason: str | None = None, **ids) -> dict[str, str]:
-    """Section 8: a status, with the IDs it is about (CaptureId=..., WorkId=..., Consumer=...)."""
+    """Section 8: a status, with the IDs it is about (CaptureId=..., WorkId=..., Consumer=...).
+
+    A worker's status may also say its RunId=... and RunSeconds=... (text).
+    """
     metadata = {CONTRACT_VERSION_KEY: CONTRACT_VERSION, STATE_KEY: state}
     keys = {"CaptureId": CAPTURE_ID_KEY, "WorkId": WORK_ID_KEY, "Consumer": CONSUMER_KEY,
-            "RequestId": REQUEST_ID_KEY}
+            "RequestId": REQUEST_ID_KEY, "RunId": RUN_ID_KEY, "RunSeconds": RUN_SECONDS_KEY}
     for name, value in ids.items():
         if value is not None:
             metadata[keys[name]] = value

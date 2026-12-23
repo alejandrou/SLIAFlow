@@ -294,6 +294,16 @@ metadata. A band that is not the next drops the cube. Before `SLIA-047`
 SLIAFlow placed each band at its offset whatever the order, so two captures
 whose bands interleaved could be handed over as one cube.
 
+With **Processing** set to **Separate processes** (`SLIA-048`), the HS Cube
+socket also carries Slicer's `CaptureRequest` to the distributor and its
+`CaptureReply` back (contract section 9), and a **UC2** row reads the UC2
+process's port, 18956 by default, on the same host. Like HS Cube, that port is
+read by SLIAFlow's own reader thread, not by an OpenIGTLinkIF connector:
+OpenIGTLinkIF keeps one message per device name and keeps a metadata key that a
+later message leaves out, while a UC2 map must be read whole, in order, with
+the status before it (contract sections 2 and 11). The UC2 row has no connector
+in the scene, so OpenIGTLinkIF does not list it.
+
 ## Regression gate
 
 This dependency adds no SLIAFlow behaviour, so it gets no new test. It is
