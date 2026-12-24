@@ -285,8 +285,9 @@ each cube under the processing contract, and serves it with a capture ID on
 distributor instead of the app, and shows the distributor's
 `DistributorStatus` messages. The capture ID SLIAFlow stores is the
 distributor's. `scripts/development/run-separated-session.ps1` starts the
-stand-in or points at the real app, together with the distributor; see
-`tools/processing/README.md`.
+stand-in or points at the real app, together with the distributor and the UC1
+and UC2 apps, each with a window that shows its result outside Slicer
+(`SLIA-057`); see `tools/processing/README.md`.
 
 SLIAFlow and the distributor assemble a cube by the same rule, the contract's
 section 5: bands 1 to N in order on one connection, with the same cube-level

@@ -9,6 +9,8 @@ clinically validated.
 | `stratum_processing/distributor.py` | The HS cube distributor (`SLIA-047`) |
 | `stratum_processing/uc1.py` | The UC1 process (`SLIA-049`) |
 | `stratum_processing/uc2.py` | The UC2 process (`SLIA-048`) |
+| `stratum_processing/uc1_app.py`, `uc2_app.py` | The UC1 and UC2 apps: those two processes, each with its window (`SLIA-057`) |
+| `stratum_processing/window.py` | What both windows share; the only module that needs PySide6 |
 | `stratum_processing/worker.py` | What the UC1 and UC2 processes share: work root, queue, statuses, replay, stop, command line |
 | `stratum_processing/child_process.py` | Runs one program with a timeout, for the UC1 and UC2 processes |
 | `stratum_processing/links.py` | One consumer port: its own socket server, one client at a time |
@@ -24,8 +26,9 @@ file and the contract differ, the contract wins.
 
 ## Setup
 
-The distributor needs what the simulators need, and the UC2 process OpenCV too,
-to decode UC2's PNG:
+The distributor needs what the simulators need, the UC2 process OpenCV too, to
+decode UC2's PNG, and the windows PySide6 (Qt for Python, LGPL-3.0, about 210 MB
+installed). The processes without a window run without PySide6:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r tools\processing\requirements.txt
@@ -305,6 +308,61 @@ cd tools\processing
 
 How the session script stops the UC2 process is checked by the tests, below.
 
+## The windows
+
+The UC1 app and the UC2 app (`SLIA-057`) are the two processes above, each with
+a window that shows its result outside Slicer. Slicer still receives the results
+as before, and the apps work the same whether or not it is connected.
+
+```powershell
+cd tools\processing
+..\..\.venv\Scripts\python.exe -m stratum_processing.uc1_app
+..\..\.venv\Scripts\python.exe -m stratum_processing.uc2_app
+```
+
+Start each in a console of its own, or both with the session script. The options
+and the lines printed are those of `stratum_processing.uc1` and
+`stratum_processing.uc2`.
+
+- UC1's selector shows SVM, KNN, K-means, PCA or the RGB image of the same run.
+  It starts nothing: UC1 computes the five on every run. It opens on
+  `imageRGB.bmp`, as Slicer does. UC2's window has no controls.
+- The pixels are those decoded from the run's files, top row first. On screen
+  they are scaled to the nearest pixel, so every colour shown is one the
+  algorithm wrote. Slicer interpolates between pixels, so edges look softer
+  there.
+- From the moment a newer cube is received, the image is marked `PREVIOUS
+  RESULT` until that cube's own result replaces it. If that run fails, or the
+  cube is refused or does not arrive whole, the mark stays and the reason is
+  shown. A cube that comes with the work ID of another capture is refused too.
+  The mark is `PREVIOUS RUN of this capture` when the newest cube is the same
+  capture, to be run again.
+- Under the image are the origin of its data, its capture ID, and the status: no
+  distributor, waiting, computing, finished with its time, or failed. These are
+  always on screen, with each text cut at 120 characters. A longer one is whole
+  in the details below them, the only part that scrolls.
+- With no distributor the app goes on trying. If it can no longer read at all,
+  because of a defect, the status says so and asks to start it again.
+- Closing the window stops the process as Ctrl+C does. It shows `Stopping` until
+  the run has ended, the build lock is released and the cube is deleted.
+- If the app cannot start (its port or work folder is in use or cannot be used,
+  the distributor's host or port is not a valid address, or its program is not
+  built), the window says why, and the exit code is 1 once it is closed.
+
+## The session
+
+From the repository root:
+
+```powershell
+.\scripts\development\run-separated-session.ps1
+```
+
+It starts the stand-in, the distributor and both apps. `-Cube` gives the
+stand-in another capture and `-RealApp` leaves it out. Closing one window is a
+normal end: the rest of the session goes on. Ctrl+C closes both windows and stops
+everything the session started. For a process without its window, give
+`-Uc1Command "-m","stratum_processing.uc1"`, or the same for UC2.
+
 ## Measurements
 
 `measure_distributor.py` sends a capture from `input\` through the stand-in
@@ -410,6 +468,9 @@ with no cleanup by hand. `test_uc1.py` does the same for the UC1 process, with
 build with an identity of the measured build: it writes five BMPs the test can
 predict from the cube, and can sleep, print a `Cuda Error` line or leave an
 image out on demand. Its `SessionStopTest` runs the session with `-NoUc2`.
+`test_windows.py` checks the two windows in Qt's offscreen mode, with the same
+fake programs: alone, on the processes, and in a session where one app ends
+first.
 `test_distributor.py` runs the distributor in the test process against
 a raw sender or the stand-in, with consumers that read the wire through a
 parser of their own, on 127.0.0.1 only; one test drives a single consumer port

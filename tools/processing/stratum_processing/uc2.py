@@ -81,12 +81,14 @@ class Uc2Process(worker.WorkerProcess):
     RESULT_DEVICE = protocol.UC2_RESULT_DEVICE_NAME
     RESULT_NOUN = "a map"
     RESULTS_NOUN = "maps"
+    BUILD_SCRIPT = uc2Run.BUILD_SCRIPT_HINT
     BUILD_TYPE = uc2Run.Uc2Build
     REFUSALS = (uc2Run.Uc2RunError,)
 
     def __init__(self, settings: Uc2Settings | None = None, report=print,
-                 processType=PopenProcess, decodePng=decodePngWithOpenCv) -> None:
-        super().__init__(settings or Uc2Settings(), report, processType)
+                 processType=PopenProcess, decodePng=decodePngWithOpenCv,
+                 *, onEvent=None) -> None:
+        super().__init__(settings or Uc2Settings(), report, processType, onEvent=onEvent)
         self._decodePng = decodePng
 
     def _newRun(self, calibrated, onFinished):
@@ -99,24 +101,25 @@ class Uc2Process(worker.WorkerProcess):
         self._report(f"Map {self._build.outputPath(result.cube).name} of capture "
                      f"{work.captureId}, run {runId}: SHA-256 {result.outputSha256}.")
 
-    def _resultMessages(self, work: worker.Work, result, runId: str) -> list:
-        """Section 6: the map, pixels as decoded, with the cube's IDs and provenance."""
-        return [self._resultImage(work, result.image, self._build.outputPath(result.cube).name,
-                                  runId, 1, 1)]
+    def _outputs(self, result) -> dict:
+        """Section 6: the map, pixels as decoded."""
+        return {self._build.outputPath(result.cube).name: result.image}
 
 
-def main(argv=None, processType=PopenProcess) -> int:
+def main(argv=None, processType=PopenProcess, run=worker.runCommandLine,
+         module: str | None = None) -> int:
+    """The UC2 process; `run` keeps it going, on the console or in a window (`uc2_app`)."""
     worker.prefixOutput(PREFIX)
     defaults = Uc2Settings()
     arguments = worker.parseArguments(argv, defaults, NAME, "UC2's blood-vessel enhancement",
-                                      "build\\uc2", "build\\uc2-process")
+                                      "build\\uc2", "build\\uc2-process", module)
     settings = Uc2Settings(
         distributorHost=arguments.distributor_host, distributorPort=arguments.distributor_port,
         listenHost=arguments.listen_host, resultPort=arguments.result_port,
         buildRoot=arguments.build_root, workRoot=arguments.work_root,
         timeoutSec=arguments.timeout)
-    return worker.runCommandLine(arguments, Uc2Process, settings, uc1Run.reclaimLock, processType,
-                                 f"UC2 build {settings.buildRoot}")
+    return run(arguments, Uc2Process, settings, uc1Run.reclaimLock, processType,
+               f"UC2 build {settings.buildRoot}")
 
 
 if __name__ == "__main__":

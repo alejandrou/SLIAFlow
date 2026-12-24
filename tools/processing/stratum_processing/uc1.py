@@ -75,14 +75,15 @@ class Uc1Process(worker.WorkerProcess):
     RESULT_DEVICE = protocol.UC1_RESULT_DEVICE_NAME
     RESULT_NOUN = "a result"
     RESULTS_NOUN = "results"
+    BUILD_SCRIPT = uc1Run.BUILD_SCRIPT_HINT
     BUILD_TYPE = uc1Run.Uc1Build
     # A cube off the LCTF grid is refused when UC1's input is described; the
     # build, the size and the paths when the run starts.
     REFUSALS = (uc1Run.Uc1RunError, workCube.CalibratedCubeError)
 
     def __init__(self, settings: Uc1Settings | None = None, report=print,
-                 processType=PopenProcess) -> None:
-        super().__init__(settings or Uc1Settings(), report, processType)
+                 processType=PopenProcess, *, onEvent=None) -> None:
+        super().__init__(settings or Uc1Settings(), report, processType, onEvent=onEvent)
 
     def _newRun(self, calibrated, onFinished):
         case = uc1Input.describeUc1Input(calibrated, self._build.inputDirectory)
@@ -95,25 +96,25 @@ class Uc1Process(worker.WorkerProcess):
             self._report(f"{fileName} of capture {work.captureId}, run {runId}: SHA-256 "
                          f"{result.outputSha256[fileName]}.")
 
-    def _resultMessages(self, work: worker.Work, result, runId: str) -> list:
+    def _outputs(self, result) -> dict:
         """Section 6: the five images, in the contract's order, pixels as decoded."""
-        count = len(uc1Run.OUTPUT_FILE_NAMES)
-        return [self._resultImage(work, result.outputs[fileName], fileName, runId, index, count)
-                for index, fileName in enumerate(uc1Run.OUTPUT_FILE_NAMES, start=1)]
+        return {fileName: result.outputs[fileName] for fileName in uc1Run.OUTPUT_FILE_NAMES}
 
 
-def main(argv=None, processType=PopenProcess) -> int:
+def main(argv=None, processType=PopenProcess, run=worker.runCommandLine,
+         module: str | None = None) -> int:
+    """The UC1 process; `run` keeps it going, on the console or in a window (`uc1_app`)."""
     worker.prefixOutput(PREFIX)
     defaults = Uc1Settings()
     arguments = worker.parseArguments(argv, defaults, NAME, "UC1's tumour classification",
-                                      "build\\uc1\\UC1", "build\\uc1-process")
+                                      "build\\uc1\\UC1", "build\\uc1-process", module)
     settings = Uc1Settings(
         distributorHost=arguments.distributor_host, distributorPort=arguments.distributor_port,
         listenHost=arguments.listen_host, resultPort=arguments.result_port,
         buildRoot=arguments.build_root, workRoot=arguments.work_root,
         timeoutSec=arguments.timeout)
-    return worker.runCommandLine(arguments, Uc1Process, settings, uc1Run.reclaimLock, processType,
-                                 f"UC1 build {settings.buildRoot}")
+    return run(arguments, Uc1Process, settings, uc1Run.reclaimLock, processType,
+               f"UC1 build {settings.buildRoot}")
 
 
 if __name__ == "__main__":

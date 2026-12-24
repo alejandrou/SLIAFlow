@@ -1,3 +1,5 @@
 -r ../simulators/requirements.txt
 # The UC2 process decodes UC2's PNG map (SLIA-048); the same pin as SLIAFlow's camera support.
 opencv-python-headless==5.0.0.93
+# The windows of the UC1 and UC2 apps (SLIA-057); the processes run without it.
+PySide6-Essentials==6.11.3

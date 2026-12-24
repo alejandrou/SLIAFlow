@@ -25,7 +25,8 @@ tools/processing, it is the UC1 process itself (`stratum_processing.uc1`),
 which runs this fake in place of UC1's program. The session tests in
 test_uc1.py start it so through run-separated-session.ps1. With
 `FAKE_UC1_IGNORE_STDIN` set, it does not stop when its standard input closes,
-so the session has to kill it.
+so the session has to kill it. `--uc1-app` in place of `--uc1-process` is the
+UC1 app, the same process with its window (`stratum_processing.uc1_app`).
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ import numpy
 
 OUTPUT_FILE_NAMES = ("pca.bmp", "svm.bmp", "knn.bmp", "kmeans.bmp", "imageRGB.bmp")
 UC1_PROCESS_FLAG = "--uc1-process"
+UC1_APP_FLAG = "--uc1-app"
 
 
 def imageBands(index: int) -> tuple:
@@ -69,8 +71,8 @@ def bmpBytes(rgb: numpy.ndarray) -> bytes:
     return header + info + rows
 
 
-def runUc1Process(arguments) -> int:
-    """The UC1 process, starting this file in place of UC1's program."""
+def runUc1Process(arguments, app: bool = False) -> int:
+    """The UC1 process, or with `app` the UC1 app, starting this file in place of UC1's program."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from stratum_processing import child_process, uc1, worker
 
@@ -81,12 +83,16 @@ def runUc1Process(arguments) -> int:
 
     if os.environ.get("FAKE_UC1_IGNORE_STDIN"):
         worker._watchStdin = lambda closed: None
+    if app:
+        from stratum_processing import uc1_app
+
+        return uc1_app.main(arguments, processType=FakeProgram)
     return uc1.main(arguments, processType=FakeProgram)
 
 
 def main(argv) -> int:
-    if len(argv) > 1 and argv[1] == UC1_PROCESS_FLAG:
-        return runUc1Process(argv[2:])
+    if len(argv) > 1 and argv[1] in (UC1_PROCESS_FLAG, UC1_APP_FLAG):
+        return runUc1Process(argv[2:], app=argv[1] == UC1_APP_FLAG)
     folder = Path(argv[1])
     log = os.environ.get("FAKE_UC1_LOG")
     if log:

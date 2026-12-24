@@ -156,6 +156,25 @@ class Uc2TestCase(unittest.TestCase):
 
 class OneCubeTest(Uc2TestCase):
 
+    def test_decoderIsStillTheFourthArgument(self) -> None:
+        self.report, decoded, events = [], [], []
+
+        def decoder(data, fileName):
+            decoded.append(fileName)
+            return uc2.decodePngWithOpenCv(data, fileName)
+
+        process = uc2.Uc2Process(
+            uc2.Uc2Settings(distributorPort=self.sender.port, resultPort=0,
+                            buildRoot=self.buildRoot, workRoot=self.workRoot),
+            self.report.append, FakeUc2Process, decoder, onEvent=events.append)
+        self.addCleanup(process.stop)
+        process.start()
+        values = cubeValues(2)
+        self.sendCube(values)
+        self.waitUntil(lambda: any(event.kind == "finished" for event in events), "the map")
+        self.assertEqual(decoded, [MAP_FILE])
+        numpy.testing.assert_array_equal(events[-1].outputs[MAP_FILE], expectedMap(values))
+
     def test_oneCubeGivesOneRunAndOneMap(self) -> None:
         process = self.startUc2()
         client = self.connect(process)
