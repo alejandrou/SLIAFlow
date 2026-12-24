@@ -35,6 +35,9 @@ process is doing now.
 A subclass (`uc1.Uc1Process`, `uc2.Uc2Process`) says which algorithm it runs:
 its build, its run, and the result it sends.
 
+A window in the same process (`window.py`, SLIA-057) is told what happens
+through `onEvent`, as `WorkerEvent`s; nothing here imports Qt.
+
 Prototype software, not clinically validated. Nothing here imports `slicer`.
 """
 
@@ -69,10 +72,40 @@ WORK_LOCK_NAME = ".work-root.lock"
 # read (SLIAFlowUc1Run.FINISH_WAIT_SEC), and some margin.
 STOP_WAIT_SEC = 15.0
 STDIN_STOP_LINE = "Standard input closed: stopping."
+# What a `WorkerEvent` tells, beside the contract's running, finished and failed.
+EVENT_DISTRIBUTOR = "distributor"
+EVENT_RECEIVED = "received"
+EVENT_OFFERED_AGAIN = "offered again"
+EVENT_NOT_RECEIVED = "not received"
+EVENT_READER_ENDED = "reader ended"
 
 
 class WorkRootRefusedError(RuntimeError):
-    """The work root is in input/, or another process owns it."""
+    """The work root is in input/, cannot be written, or another process owns it."""
+
+
+class DistributorAddressError(ValueError):
+    """The distributor's host or port is not an address that can ever answer."""
+
+
+# Why `WorkerProcess.start` refuses to start.
+START_REFUSALS = (igtl_transport.PortRefusedError, WorkRootRefusedError, DistributorAddressError)
+
+
+def distributorAddressRefusal(host: str, port: int) -> str | None:
+    """Why nothing can ever answer at `host:port`, or None. The name is not looked up."""
+    problem = None
+    if not 1 <= port <= 65535:
+        problem = "the port is not from 1 to 65535"
+    elif not host.strip():
+        problem = "the host is empty"
+    else:
+        try:
+            host.encode("idna")  # As the socket does.
+        except UnicodeError as error:
+            problem = f"the host is not a valid name ({error})"
+    return None if problem is None else (
+        f"The distributor's address {host}:{port} cannot be used: {problem}.")
 
 
 def workRootRefusal(workRoot, name: str) -> str | None:
@@ -100,8 +133,12 @@ class WorkRootLock:
 
     def acquire(self) -> None:
         """Hold the work root, or raise WorkRootRefusedError. Nothing else is written."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.path, "a+b")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self.path, "a+b")
+        except OSError as error:
+            raise WorkRootRefusedError(
+                f"The work root {self.path.parent} cannot be used: {error}") from error
         try:
             handle.seek(0)
             if os.name == "nt":
@@ -163,6 +200,32 @@ class Work:
     detail: str | None = None
 
 
+@dataclass(frozen=True, eq=False)
+class WorkerEvent:
+    """One thing that happened, for a window in the same process (SLIA-057).
+
+    `kind` is EVENT_DISTRIBUTOR (`connected` says whether the distributor
+    answers), EVENT_RECEIVED (a whole cube arrived), EVENT_OFFERED_AGAIN (the
+    distributor's newest cube is one already taken, which is not run again),
+    EVENT_NOT_RECEIVED (a newer cube was refused or dropped, or came without
+    IDs or with those of another cube, for the `reason`), EVENT_READER_ENDED
+    (no cube can be received any more, for the `reason`), or STATE_RUNNING,
+    STATE_FINISHED or STATE_FAILED for the work named. A cube is told as received before its run can start.
+    """
+
+    kind: str
+    captureId: str | None = None
+    workId: str | None = None
+    connected: bool = False
+    # Why it failed, was not received, or can no longer be.
+    reason: str = ""
+    seconds: float | None = None
+    origin: str = ""
+    detail: str | None = None
+    # The images of a finished run, as decoded: (lines, samples, 3) uint8 by file name.
+    outputs: dict = field(default_factory=dict, repr=False)
+
+
 class WorkerProcess:
     """Runs an algorithm on each cube from the distributor and serves the results, on threads.
 
@@ -170,11 +233,16 @@ class WorkerProcess:
 
     - `NAME` ("UC1"), `STATUS_DEVICE` and `RESULT_DEVICE`, and `RESULT_NOUN`
       ("a map") and `RESULTS_NOUN` ("maps"), for the messages;
-    - `BUILD_TYPE`, the staged build's class (a `LockedBuild`);
+    - `BUILD_TYPE`, the staged build's class (a `LockedBuild`), and
+      `BUILD_SCRIPT`, the script that makes it;
     - `_newRun(calibrated, onFinished)`, a `BuildRun` on the cube written,
       or a `REFUSALS` error saying why the cube cannot be run;
-    - `_resultMessages(work, result, runId)`, the images sent after `finished`
-      (contract section 6), and `_reportResult`, what it prints of them.
+    - `_outputs(result)`, the images sent after `finished`, by file name and in
+      the contract's order (section 6), and `_reportResult`, what it prints of
+      them.
+
+    `onEvent` is called with each `WorkerEvent`, on the thread where it
+    happened, and must return at once.
     """
 
     NAME = ""
@@ -183,12 +251,15 @@ class WorkerProcess:
     RESULT_NOUN = "a result"
     RESULTS_NOUN = "results"
     BUILD_TYPE = None
+    BUILD_SCRIPT = ""
     # The errors a run, or the making of one, refuses a cube with.
     REFUSALS: tuple = ()
 
-    def __init__(self, settings: WorkerSettings, report=print, processType=PopenProcess) -> None:
+    def __init__(self, settings: WorkerSettings, report=print, processType=PopenProcess,
+                 *, onEvent=None) -> None:
         self.settings = settings
         self._report = report
+        self._onEvent = onEvent or (lambda event: None)
         self._processType = functools.partial(processType, report=report)
         self._build = self.BUILD_TYPE(self.settings.buildRoot)
         self._workFolder = Path(self.settings.workRoot) / workCube.WORK_CUBE_NAME
@@ -206,7 +277,8 @@ class WorkerProcess:
         self._condition = threading.Condition()
         self._waiting: Work | None = None
         self._current: Work | None = None
-        self._seenWork: set = set()
+        # The capture ID of each.
+        self._seenWork: dict = {}
         # Set when a run's program could not be confirmed to have ended: its
         # cube and the build lock stay.
         self._leftBehind = False
@@ -215,6 +287,8 @@ class WorkerProcess:
         self._lastOutcome: list = []
         self._state: bytes | None = None
         self._distributorState = receivedCube.STATE_OFF
+        # Why no cube can be received any more, once the reader has ended by itself.
+        self._readerProblem = ""
         self._stopRequested = threading.Event()
         self._threads: list = []
 
@@ -223,7 +297,7 @@ class WorkerProcess:
     def _newRun(self, calibrated, onFinished):
         raise NotImplementedError
 
-    def _resultMessages(self, work: Work, result, runId: str) -> list:
+    def _outputs(self, result) -> dict:
         raise NotImplementedError
 
     def _reportResult(self, work: Work, result, runId: str) -> None:
@@ -233,21 +307,38 @@ class WorkerProcess:
     def resultPort(self) -> int:
         return self._link.port
 
+    def buildRefusal(self) -> str | None:
+        """Why no run can start: the program was never built. Each run checks the rest."""
+        program = self._build.executablePath
+        if program.is_file():
+            return None
+        return f"{program} is missing. Build {self.NAME} with {self.BUILD_SCRIPT}."
+
     # --- Lifecycle -------------------------------------------------------
 
     def start(self) -> None:
         """Hold the work root, serve the result port, then connect to the distributor.
 
-        Raises WorkRootRefusedError or PortRefusedError, and then holds nothing.
+        Raises one of START_REFUSALS, and then holds nothing.
         """
+        refusal = distributorAddressRefusal(self.settings.distributorHost,
+                                            self.settings.distributorPort)
+        if refusal is not None:
+            raise DistributorAddressError(refusal)
         refusal = workRootRefusal(self.settings.workRoot, self.NAME)
         if refusal is not None:
             raise WorkRootRefusedError(refusal)
         self._workLock.acquire()
         try:
             self._link.start()
-        except BaseException:
+        except BaseException as error:
             self._workLock.release()
+            if (isinstance(error, (OSError, OverflowError))
+                    and not isinstance(error, igtl_transport.PortRefusedError)):
+                # An address that is not this computer's, or no port number.
+                raise igtl_transport.PortRefusedError(
+                    f"The result port {self.settings.listenHost}:{self.settings.resultPort} "
+                    f"cannot be opened: {error}") from error
             raise
         self._report(f"Serving Slicer on {self._link.host}:{self._link.port}.")
         self._setState(self._waitingText())
@@ -324,6 +415,8 @@ class WorkerProcess:
                 link.sendControl(self._state)
 
     def _waitingText(self) -> str:
+        if self._readerProblem:
+            return self._readerProblem
         address = f"{self.settings.distributorHost}:{self.settings.distributorPort}"
         if self._distributorState == receivedCube.STATE_CONNECTED:
             return f"Waiting for a cube from the distributor at {address}."
@@ -351,40 +444,142 @@ class WorkerProcess:
     # --- Reading the distributor -----------------------------------------
 
     def _poll(self) -> None:
-        while not self._stopRequested.wait(POLL_SEC):
+        """Follow the reader until the stop. If either ends before, no cube comes: say so."""
+        try:
+            self._followReader()
+            problem = "its thread stopped"
+        except Exception as error:
+            problem = repr(error)
+        if self._stopRequested.is_set():
+            return
+        self._reader.stop()
+        self._readerProblem = (f"No new cube will be received: start {self.NAME} again. Its "
+                               f"process no longer reads the distributor ({problem}).")
+        self._onEvent(WorkerEvent(EVENT_READER_ENDED, reason=self._readerProblem))
+        self._tellWaiting()
+
+    def _tellWaiting(self) -> None:
+        with self._condition:
+            idle = self._current is None and self._waiting is None
+        if idle:
+            self._setState(self._waitingText())
+        else:
+            self._report(self._waitingText())
+
+    def _followReader(self) -> None:
+        """Take what the reader gives until the stop, or until the reader's thread has ended."""
+        running = True
+        while running and not self._stopRequested.wait(POLL_SEC):
+            # Asked first, so that the last poll has all that an ended reader left.
+            running = self._reader.running
             update = self._reader.poll()
             if update.state != self._distributorState:
                 self._distributorState = update.state
-                with self._condition:
-                    idle = self._current is None and self._waiting is None
-                if idle:
-                    self._setState(self._waitingText())
-                else:
-                    self._report(self._waitingText())
-            for message in update.messages:
-                if message.refusal is not None:
-                    self._report(f"Refused from the distributor: {message.refusal}.")
-            for dropped in update.dropped:
-                self._report(f"Dropped a cube of {dropped.bandsDeclared} bands: {dropped.detail}")
-            if update.completed is not None:
-                self._offer(update.completed)
+                self._onEvent(WorkerEvent(
+                    EVENT_DISTRIBUTOR, connected=update.state == receivedCube.STATE_CONNECTED))
+                self._tellWaiting()
+            self._follow(update)
             del update
+
+    def _follow(self, update) -> None:
+        """Take the cube of one poll, and tell what was not received before and after it.
+
+        The reader gives refusals and drops apart, so which of the two came
+        last is not known: the last of each is told, together.
+        """
+        completedAt, droppedAfter = -1, False
+        if update.completed is not None:
+            # A completed cube clears both, so either is of a cube after it.
+            droppedAfter = bool(update.progress.incompleteDetail
+                                or update.progress.previousIncompleteDetail)
+            completedAt = self._completionIndex(update, droppedAfter)
+        # Of each side, the last refusal and the last drop.
+        before, after = {}, {}
+        for index, message in enumerate(update.messages):
+            if message.refusal is None:
+                continue
+            text = f"Refused from the distributor: {message.refusal}."
+            if message.messageType == "STRING":
+                self._report(text)  # A status, never part of a cube.
+            else:
+                self._report(text)
+                (after if index > completedAt else before)["refused"] = text
+        for dropped in update.dropped:
+            text = f"Dropped a cube of {dropped.bandsDeclared} bands: {dropped.detail}"
+            self._report(text)
+            (after if droppedAfter else before)["dropped"] = text
+        self._tellNotReceived(*before.values())
+        if update.completed is not None:
+            self._offer(update.completed)
+        self._tellNotReceived(*after.values())
+
+    @staticmethod
+    def _completionIndex(update, droppedAfter: bool) -> int:
+        """Which message of the poll completed its cube.
+
+        Its band N is not enough to know it: a later cube has one too. But every
+        accepted band is of one cube, so those after it are taken off the end:
+        the cube being received, then the dropped ones, newest first, until what
+        is left ends as a whole cube does. If a drop came after it and more than
+        one place is possible, the first is taken: a reason too many, never one lost.
+        """
+        accepted = [index for index, message in enumerate(update.messages)
+                    if message.bandNumber is not None]
+        numbers = [update.messages[index].bandNumber for index in accepted]
+        progress = update.progress
+        if not progress.complete and not progress.incompleteDetail:
+            del numbers[len(numbers) - progress.bandsReceived:]
+        whole = list(range(1, update.completed.bands + 1))
+        places = []
+        # A displaced cube was whole, and always before the completed one.
+        dropped = [cube.received for cube in update.dropped
+                   if cube.detail != receivedCube.CubeAssembler.DISPLACED_DETAIL]
+        while numbers:
+            # The first bands may have come in an earlier poll.
+            if numbers[-len(whole):] == whole[-len(numbers):]:
+                places.append(accepted[len(numbers) - 1])
+            if not dropped or tuple(numbers[-len(dropped[-1]):]) != dropped[-1]:
+                break
+            del numbers[-len(dropped.pop()):]
+        return places[-1 if droppedAfter else 0]
+
+    def _tellNotReceived(self, *reasons: str) -> None:
+        """Cubes newer than the image a window shows were lost, for these reasons, if any.
+
+        One line each: a reason can hold text of the sender's.
+        """
+        if reasons:
+            self._onEvent(WorkerEvent(EVENT_NOT_RECEIVED, reason="\n".join(
+                " ".join(reason.split()) for reason in reasons)))
+
+    def _refuseCube(self, reason: str) -> None:
+        self._report(reason)
+        self._tellNotReceived(reason)
 
     def _offer(self, cube) -> None:
         captureId, workId = cube.captureId, cube.workId
         if not (receivedCube.isContractId(captureId) and receivedCube.isContractId(workId)):
-            self._report(f"A cube came without the distributor's capture and work IDs "
-                         f"({captureId}, {workId}); it is not run (contract section 3).")
+            self._refuseCube(f"A cube came without the distributor's capture and work IDs "
+                             f"({captureId}, {workId}); it is not run (contract section 3).")
             return
         work = Work(cube, captureId, workId, cube.dataOrigin or protocol.RECEIVED_ORIGIN,
                     cube.simulationDetail)
         with self._condition:
-            if workId in self._seenWork:
+            seenCapture = self._seenWork.get(workId)
+            if seenCapture is not None and seenCapture != captureId:
+                self._refuseCube(f"A cube of capture {captureId} came with work ID {workId}, "
+                                 f"which is of capture {seenCapture}; it is not run (contract "
+                                 "section 9).")
+                return
+            if seenCapture is not None:
                 self._report(f"Work {workId} on capture {captureId} was offered again; it is "
                              "not run again.")
+                self._onEvent(WorkerEvent(EVENT_OFFERED_AGAIN, captureId, workId))
                 return
-            self._seenWork.add(workId)
+            self._seenWork[workId] = captureId
             displaced, self._waiting = self._waiting, work
+            # Under the condition, so that it is told before its run can start.
+            self._onEvent(WorkerEvent(EVENT_RECEIVED, captureId, workId))
             self._condition.notify_all()
         self._report(f"Cube received: capture {captureId}, work {workId}, {cube.bands} bands of "
                      f"{cube.samples} x {cube.lines} {cube.dtype.name}.")
@@ -425,6 +620,8 @@ class WorkerProcess:
         self._report(text)
         self._send(self._status(protocol.STATE_FAILED, text, work, Reason=reason, **ids),
                    outcome=True)
+        self._onEvent(WorkerEvent(protocol.STATE_FAILED, work.captureId, work.workId,
+                                  reason=reason))
 
     def _runWork(self, work: Work) -> None:
         cube, work.cube = work.cube, None
@@ -471,6 +668,7 @@ class WorkerProcess:
             return
         self._setState(f"Running {self.NAME} on capture {work.captureId}, run {runId}.",
                        protocol.STATE_RUNNING, work, RunId=runId)
+        self._onEvent(WorkerEvent(protocol.STATE_RUNNING, work.captureId, work.workId))
         while not done.wait(0.1):
             if self._stopRequested.is_set():
                 run.cancel()
@@ -489,7 +687,13 @@ class WorkerProcess:
         self._report(text)
         status = self._status(protocol.STATE_FINISHED, text, work, RunId=runId,
                               RunSeconds=seconds)
-        self._send(status, *self._resultMessages(work, result, runId), outcome=True)
+        outputs = self._outputs(result)
+        images = [self._resultImage(work, pixels, fileName, runId, index, len(outputs))
+                  for index, (fileName, pixels) in enumerate(outputs.items(), start=1)]
+        self._send(status, *images, outcome=True)
+        self._onEvent(WorkerEvent(protocol.STATE_FINISHED, work.captureId, work.workId,
+                                  seconds=result.elapsedSec, origin=work.origin,
+                                  detail=work.detail, outputs=outputs))
 
 
 # ----------------------------------------------------------------------
@@ -521,11 +725,14 @@ class PrefixedLines:
 
 
 def parseArguments(argv, defaults: WorkerSettings, name: str, program: str, buildHint: str,
-                   workHint: str):
-    """The worker's command line; `defaults` gives its ports, build and work root."""
+                   workHint: str, module: str | None = None):
+    """The worker's command line; `defaults` gives its ports, build and work root.
+
+    `module` is the one started, if not the process's own.
+    """
     label = name.lower()
     parser = argparse.ArgumentParser(
-        prog=f"python -m stratum_processing.{label}",
+        prog=f"python -m stratum_processing.{module or label}",
         description=f"The {name} process: runs {program} on each cube from the distributor and "
                     "serves its results to Slicer.")
     parser.add_argument("--distributor-host", default=defaults.distributorHost,
@@ -569,42 +776,63 @@ def _watchStdin(closed: threading.Event) -> None:
     closed.set()
 
 
-def runCommandLine(arguments, processClass, settings: WorkerSettings, reclaim, processType,
-                   readyText: str) -> int:
-    """Run a worker process from its parsed command line until Ctrl+C, then stop it.
+class StopRequests:
+    """What asks a worker to stop: Ctrl+C, standard input closing, or --duration ending.
 
-    `reclaim(build, owners)` is `SLIAFlowUc1Run.reclaimLock`, run instead with
-    --reclaim-build-lock.
+    Made once the result port listens, as `InterruptFlag` asks, and used as a
+    context manager, which gives the signal handlers back.
     """
-    if arguments.reclaim_build_lock:
-        done, why = reclaim(processClass.BUILD_TYPE(arguments.build_root), arguments.lock_owner)
-        print(why)
-        return 0 if done else 1
+
+    def __init__(self, arguments, name: str) -> None:
+        self._stdinClosed = threading.Event()
+        if arguments.stop_on_stdin_close:
+            threading.Thread(target=_watchStdin, args=(self._stdinClosed,),
+                             name=f"{name.lower()} stdin", daemon=True).start()
+        self._deadline = (None if arguments.duration is None
+                          else time.monotonic() + arguments.duration)
+        self._interrupt = igtl_transport.InterruptFlag()
+
+    def __enter__(self) -> StopRequests:
+        return self
+
+    def __exit__(self, *exception) -> None:
+        self.restore()
+
+    def restore(self) -> None:
+        self._interrupt.restore()
+
+    @property
+    def requested(self) -> bool:
+        return (self._interrupt.requested or self.stdinClosed
+                or (self._deadline is not None and time.monotonic() >= self._deadline))
+
+    @property
+    def stdinClosed(self) -> bool:
+        return self._stdinClosed.is_set()
+
+
+def reclaimBuildLock(arguments, processClass, reclaim) -> int:
+    """--reclaim-build-lock: `reclaim(build, owners)` is `SLIAFlowUc1Run.reclaimLock`."""
+    done, why = reclaim(processClass.BUILD_TYPE(arguments.build_root), arguments.lock_owner)
+    print(why)
+    return 0 if done else 1
+
+
+def printPrototypeNotice(processClass) -> None:
     print(f"Prototype software, not clinically validated. Its {processClass.RESULTS_NOUN} are "
           "not validated.")
-    process = processClass(settings, report=print, processType=processType)
-    try:
-        process.start()
-    except (igtl_transport.PortRefusedError, WorkRootRefusedError) as refusal:
-        print(f"ERROR: {refusal}")
-        return 1
-    stdinClosed = threading.Event()
-    if arguments.stop_on_stdin_close:
-        threading.Thread(target=_watchStdin, args=(stdinClosed,),
-                         name=f"{processClass.NAME.lower()} stdin", daemon=True).start()
+
+
+def printReady(settings: WorkerSettings, readyText: str) -> None:
     print(f"Reading cubes from the distributor at {settings.distributorHost}:"
           f"{settings.distributorPort}; {readyText}; cubes written to "
           f"{Path(settings.workRoot) / workCube.WORK_CUBE_NAME}; a run is killed after "
           f"{settings.timeoutSec:g} s.")
     print(READY_LINE)
-    with igtl_transport.InterruptFlag() as interrupt:
-        deadline = None if arguments.duration is None else time.monotonic() + arguments.duration
-        while (not interrupt.requested and not stdinClosed.is_set()
-               and (deadline is None or time.monotonic() < deadline)):
-            time.sleep(0.1)
-    if stdinClosed.is_set():
-        print(STDIN_STOP_LINE)
-    ended = process.stop()
+
+
+def printStopped(processClass, ended: bool) -> int:
+    """The closing lines after `stop` gave `ended`, and the exit code."""
     peak = peakProcessMemory()
     if peak is not None:
         print(f"Peak memory: working set {peak[0] / 1024**2:.0f} MB, private "
@@ -614,6 +842,30 @@ def runCommandLine(arguments, processClass, settings: WorkerSettings, reclaim, p
         return 1
     print("stopped.")
     return 0
+
+
+def runCommandLine(arguments, processClass, settings: WorkerSettings, reclaim, processType,
+                   readyText: str) -> int:
+    """Run a worker process without a window until it is asked to stop, then stop it.
+
+    `window.runApp` takes the same arguments and shows a window meanwhile.
+    """
+    if arguments.reclaim_build_lock:
+        return reclaimBuildLock(arguments, processClass, reclaim)
+    printPrototypeNotice(processClass)
+    process = processClass(settings, report=print, processType=processType)
+    try:
+        process.start()
+    except START_REFUSALS as refusal:
+        print(f"ERROR: {refusal}")
+        return 1
+    with StopRequests(arguments, processClass.NAME) as stopRequests:
+        printReady(settings, readyText)
+        while not stopRequests.requested:
+            time.sleep(0.1)
+    if stopRequests.stdinClosed:
+        print(STDIN_STOP_LINE)
+    return printStopped(processClass, process.stop())
 
 
 def prefixOutput(prefix: str) -> None:

@@ -151,7 +151,7 @@ app or stand-in --18946--> distributor --18951--> Slicer
 app or stand-in --18944 LiveView, 18945 stereo--> Slicer
 ```
 
-The eight cards, in this order:
+The nine cards, in this order:
 
 | Card | Step |
 | --- | --- |
@@ -159,6 +159,7 @@ The eight cards, in this order:
 | `SLIA-047` | The distributor: one client of the app, the same cube for Slicer, UC1 and UC2 |
 | `SLIA-048` | UC2 as a separate process, its map shown in Slicer |
 | `SLIA-049` | UC1 as a separate process, its five images shown in Slicer |
+| `SLIA-057` | UC1 and UC2 as two desktop apps, each with its own window |
 | `SLIA-052` | The separated session under failures and over a long session |
 | `SLIA-050` | Comparison with the in-Slicer runs on every capture, then their removal |
 | `SLIA-051` | Calibration of the app's raw cube in the distributor |

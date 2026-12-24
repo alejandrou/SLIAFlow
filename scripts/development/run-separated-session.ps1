@@ -19,28 +19,30 @@ param(
     # in -Uc1Command or -Uc2Command, with --distributor-port.
     [string[]]$DistributorArguments = @(),
 
-    # Leave the UC1 process out, to stop and start it in a window of its own:
-    # cd tools\processing; ..\..\.venv\Scripts\python.exe -m stratum_processing.uc1
+    # Leave the UC1 app out, to stop and start it from a console of its own:
+    # cd tools\processing; ..\..\.venv\Scripts\python.exe -m stratum_processing.uc1_app
     [switch]$NoUc1,
 
-    # The Python arguments that start the UC1 process, from tools\processing,
-    # and any of its options. The processing tests give tests\fake_uc1.py
+    # The Python arguments that start the UC1 app, from tools\processing, and
+    # any of its options. "-m","stratum_processing.uc1" is the same process
+    # without a window. The processing tests give tests\fake_uc1.py
     # --uc1-process, a slow stand-in for UC1's program, to check the stop below.
-    [string[]]$Uc1Command = @("-m", "stratum_processing.uc1"),
+    [string[]]$Uc1Command = @("-m", "stratum_processing.uc1_app"),
 
     # How long the UC1 process is given to end its run and stop by itself
     # before it is killed.
     [ValidateRange(1, 300)]
     [int]$Uc1StopSec = 20,
 
-    # Leave the UC2 process out, to stop and start it in a window of its own:
-    # cd tools\processing; ..\..\.venv\Scripts\python.exe -m stratum_processing.uc2
+    # Leave the UC2 app out, to stop and start it from a console of its own:
+    # cd tools\processing; ..\..\.venv\Scripts\python.exe -m stratum_processing.uc2_app
     [switch]$NoUc2,
 
-    # The Python arguments that start the UC2 process, from tools\processing,
-    # and any of its options. The processing tests give tests\fake_uc2.py
+    # The Python arguments that start the UC2 app, from tools\processing, and
+    # any of its options. "-m","stratum_processing.uc2" is the same process
+    # without a window. The processing tests give tests\fake_uc2.py
     # --uc2-process, a slow stand-in for UC2's program, to check the stop below.
-    [string[]]$Uc2Command = @("-m", "stratum_processing.uc2"),
+    [string[]]$Uc2Command = @("-m", "stratum_processing.uc2_app"),
 
     # How long the UC2 process is given to end its run and stop by itself
     # before it is killed.
@@ -49,14 +51,16 @@ param(
 )
 
 # The separated session of ADR-0008: the stand-in for IUMA's app, the HS cube
-# distributor (SLIA-047), the UC1 process (SLIA-049) and the UC2 process
-# (SLIA-048), each in a process of its own, with their lines shown here as they
-# are printed. Ctrl+C stops the processes this session started, UC1's and
-# UC2's own runs among them, and nothing else.
+# distributor (SLIA-047), and the UC1 and UC2 apps, which are the UC1 process
+# (SLIA-049) and the UC2 process (SLIA-048) with a window each (SLIA-057). Each
+# is a process of its own, with its lines shown here as they are printed.
+# Ctrl+C stops the processes this session started, UC1's and UC2's own runs
+# among them, and nothing else.
 #
 # UC1 and UC2 do not depend on each other: if one of them ends by itself, the
-# session says so, reclaims the lock its run left, and goes on without it. If
-# the stand-in or the distributor ends, the session stops.
+# session says so, reclaims the lock its run left, and goes on without it.
+# Closing its window is a normal end, and leaves no lock. If the stand-in or
+# the distributor ends, the session stops.
 #
 # The UC1 and UC2 processes are asked to stop first: the standard input of
 # each, which only this session holds, is closed, and each kills its run,
@@ -341,7 +345,7 @@ try {
             @($Uc1Command) + @("--stop-on-stdin-close"))))
     }
     else {
-        Write-Host "[session] -NoUc1: start the UC1 process in a window of its own."
+        Write-Host "[session] -NoUc1: start the UC1 app from a console of its own."
     }
     if (-not $NoUc2) {
         # It connects to the distributor's UC2 port, 18953, and keeps trying
@@ -350,7 +354,7 @@ try {
             @($Uc2Command) + @("--stop-on-stdin-close"))))
     }
     else {
-        Write-Host "[session] -NoUc2: start the UC2 process in a window of its own."
+        Write-Host "[session] -NoUc2: start the UC2 app from a console of its own."
     }
     Write-Host "[session] Press Ctrl+C to stop the session."
 
@@ -369,7 +373,12 @@ try {
             if (-not $open -and $session.Process.HasExited -and $session.StopsOnInputClose) {
                 $session.Ended = $true
                 $session.StoppedCleanly = ($session.Process.ExitCode -eq 0)
-                Write-Host "[session] WARNING: the $($session.Label) ended with exit code $($session.Process.ExitCode). The session goes on without it; it can be started again in a window of its own." -ForegroundColor Red
+                if ($session.StoppedCleanly) {
+                    Write-Host "[session] The $($session.Label) was closed. The session goes on without it; it can be started again from a console of its own."
+                }
+                else {
+                    Write-Host "[session] WARNING: the $($session.Label) ended with exit code $($session.Process.ExitCode). The session goes on without it; it can be started again from a console of its own." -ForegroundColor Red
+                }
                 # A program it left running is recorded, to be stopped with the session.
                 Update-ProcessTree -Tree $tree
                 Restore-BuildLocks -Sessions @($session)

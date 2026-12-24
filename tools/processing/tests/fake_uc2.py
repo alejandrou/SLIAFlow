@@ -20,7 +20,8 @@ tools/processing, it is the UC2 process itself (`stratum_processing.uc2`),
 which runs this fake in place of `uc2_bvmap.exe`. The session tests in
 test_uc2.py start it so through run-separated-session.ps1. With
 `FAKE_UC2_IGNORE_STDIN` set, it does not stop when its standard input closes,
-so the session has to kill it.
+so the session has to kill it. `--uc2-app` in place of `--uc2-process` is the
+UC2 app, the same process with its window (`stratum_processing.uc2_app`).
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import numpy
 
 UC2_BANDS = (4, 16, 50)
 UC2_PROCESS_FLAG = "--uc2-process"
+UC2_APP_FLAG = "--uc2-app"
 
 
 def readCube(folder: Path) -> numpy.ndarray:
@@ -48,8 +50,8 @@ def readCube(folder: Path) -> numpy.ndarray:
     return numpy.fromfile(folder / "LCTF_Calibrated_Cube_Single.dat", dtype="<f4").reshape(shape)
 
 
-def runUc2Process(arguments) -> int:
-    """The UC2 process, starting this file in place of UC2's program."""
+def runUc2Process(arguments, app: bool = False) -> int:
+    """The UC2 process, or with `app` the UC2 app, starting this file in place of UC2's program."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from stratum_processing import child_process, uc2, worker
 
@@ -60,12 +62,16 @@ def runUc2Process(arguments) -> int:
 
     if os.environ.get("FAKE_UC2_IGNORE_STDIN"):
         worker._watchStdin = lambda closed: None
+    if app:
+        from stratum_processing import uc2_app
+
+        return uc2_app.main(arguments, processType=FakeProgram)
     return uc2.main(arguments, processType=FakeProgram)
 
 
 def main(argv) -> int:
-    if len(argv) > 1 and argv[1] == UC2_PROCESS_FLAG:
-        return runUc2Process(argv[2:])
+    if len(argv) > 1 and argv[1] in (UC2_PROCESS_FLAG, UC2_APP_FLAG):
+        return runUc2Process(argv[2:], app=argv[1] == UC2_APP_FLAG)
     folder = Path(argv[1])
     log = os.environ.get("FAKE_UC2_LOG")
     if log:
