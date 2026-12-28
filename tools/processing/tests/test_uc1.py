@@ -315,6 +315,9 @@ class WorkTest(Uc1TestCase):
         firstId, _ = self.sendCube(firstValues)
         client.waitFor(lambda c: self.statuses(c, "running"), "the first run")
         secondId, _ = self.sendCube(cubeValues(12))
+        # Two cubes within one poll of the reader would leave only the third to the queue.
+        self.waitUntil(lambda: any(f"Cube received: capture {secondId}" in line
+                                   for line in self.report), "the second cube to be queued")
         thirdId, _ = self.sendCube(thirdValues)
         client.waitFor(lambda c: len(self.images(c)) == 10, "two results")
         images = self.images(client)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -19,6 +21,13 @@ START_ATTEMPTS = 3
 # What the transport says when another socket listens on the port
 # (`igtl_transport.portInUseMessage`); a reserved port is refused otherwise.
 PORT_TAKEN_TEXT = "already being served"
+
+# Where `freeBasePort` looks: below 49152, from which Windows hands out ports to
+# any program that asks for a free one, and above the ports SLIAFlow uses. A random
+# start keeps two test runs apart; no port is offered twice in one run.
+_TEST_PORTS = range(20000, 49000, 3)
+_firstTestPort = random.randrange(len(_TEST_PORTS))
+_testPorts = itertools.cycle((*_TEST_PORTS[_firstTestPort:], *_TEST_PORTS[:_firstTestPort]))
 
 
 def pinnedRequirement(requirementsPath: Path, packageName: str) -> str:
@@ -42,12 +51,8 @@ def freeBasePort() -> int:
     The ports are closed again before this returns, so another process can take
     one before the test opens it. Open them through `startOnFreePorts`.
     """
-    for _attempt in range(50):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            base = probe.getsockname()[1]
-        if base + 2 > 65535:
-            continue
+    for _attempt in range(500):
+        base = next(_testPorts)
         held = []
         try:
             for offset in range(3):
