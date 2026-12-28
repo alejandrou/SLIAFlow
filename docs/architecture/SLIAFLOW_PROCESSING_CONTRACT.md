@@ -17,7 +17,9 @@ clinical result.
 ## 1. Processes and ports
 
 ```text
-app or stand-in --18944 LiveView, 18945 stereo--> Slicer
+app or stand-in --18944 LiveView--> relay --18957--> Slicer
+                                         --18958--> combined window
+app or stand-in --18945 stereo--> Slicer
 app or stand-in --18946 cube--> distributor <--18951 cube and control--> Slicer
                                            --18952 cube--> UC1 --18954 results, status--> Slicer
                                            --18953 cube--> UC2 --18956 results, status--> Slicer
@@ -25,7 +27,7 @@ app or stand-in --18946 cube--> distributor <--18951 cube and control--> Slicer
 
 | Port | Server | Client | Content |
 | --- | --- | --- | --- |
-| 18944 | App or stand-in | Slicer | LiveView, as today |
+| 18944 | App or stand-in | LiveView relay | LiveView, as the app sends it |
 | 18945 | App or stand-in | Slicer | Stereo, as today |
 | 18946 | App or stand-in | Distributor | HS cube, as the app sends it |
 | 18951 | Distributor | Slicer | Cube, distributor status, capture reply; Slicer's capture request in the reverse direction |
@@ -33,6 +35,21 @@ app or stand-in --18946 cube--> distributor <--18951 cube and control--> Slicer
 | 18953 | Distributor | UC2 | Cube and work ID |
 | 18954 | UC1 | Slicer | UC1 results and status |
 | 18956 | UC2 | Slicer | UC2 results and status |
+| 18957 | LiveView relay | Slicer | LiveView, each frame unchanged |
+| 18958 | LiveView relay | Combined window | The relay's token, then LiveView, each frame unchanged after its age |
+
+- The relay (`ADR-0009`, `SLIA-058`) runs in a session started with `uc1_start`,
+  `uc2_start` or `stratum_start`. Without it Slicer reads 18944 itself, as before.
+  It keeps only the newest frame for each viewer, sends none to one that connects
+  later, and disconnects both when the app's LiveView connection is lost. Its links
+  carry the app's own messages, so sections 2 and 3 do not apply to them.
+- On 18958 the relay's first message is one STRING, device name `LiveRelay`, whose text
+  is the session's token (`-` for a relay started by hand). The combined window takes no
+  frame from a sender whose first message is not that. Slicer's link has no such message.
+- The relay passes on no frame older than 2 seconds, counted from its first byte from the
+  app. On 18958 a STRING, device name `LiveAge`, goes before each frame with its age in
+  seconds, and the window calls no picture live beyond 2 seconds in all. An age without a
+  frame after it belongs to one that was left out. Slicer's link has no ages.
 
 - Each port serves one active client. The existing transport serializes
   clients and can leave an additional connection waiting (`SLIA-018`).

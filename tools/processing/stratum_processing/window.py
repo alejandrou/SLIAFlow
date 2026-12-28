@@ -10,7 +10,8 @@ An image is current only while its work ID is that of the newest cube, and a cub
 that was refused or dropped on the way counts too. Otherwise it is marked as
 previous, above the image: nothing is drawn over it.
 
-`uc1_app.py` and `uc2_app.py` give each app's own window.
+`uc1_app.py` and `uc2_app.py` give each app's own window, and `stratum_app.py` puts
+both in one, beside the live view (SLIA-058).
 
 Prototype software, not clinically validated. Nothing here imports `slicer`.
 """
@@ -145,18 +146,71 @@ class DetailsArea(QScrollArea):
         return min(self.widget().layout().totalHeightForWidth(width), DETAILS_HEIGHT)
 
 
-class WorkerWindow(QWidget):
-    """What both apps show: the notice, the image with its marks, its origin and the status.
+def textLabel(text: str, style: str = "") -> TextLabel:
+    label = TextLabel(text)
+    label.setStyleSheet(style)
+    return label
+
+
+class Panel(QWidget):
+    """A heading, an image with a mark above it, and its origin and status below it.
 
     Only the details scroll. The rest is always on screen, so its texts are cut
-    to `BRIEF_LENGTH` and the window is never lower than they need.
+    to `BRIEF_LENGTH` and the panel is never lower than they need.
     """
+
+    def __init__(self, heading: str, mark: str) -> None:
+        super().__init__()
+        self.heading = textLabel(heading, "font-weight: bold;")
+        self.mark = textLabel(
+            mark, "font-weight: bold; color: black; background: #ffb000; padding: 4px;")
+        # Its place is kept, so the image does not move when it appears.
+        policy = self.mark.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.mark.setSizePolicy(policy)
+        self.mark.hide()
+        self.view = ImageView()
+        self.origin = textLabel("")
+        self.status = textLabel("")
+        self.details = textLabel("")
+        self.detailsArea = DetailsArea(self.details)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.heading)
+        self._addControls(layout)
+        layout.addWidget(self.mark)
+        layout.addWidget(self.view, 1)
+        for widget in (self.origin, self.status, self.detailsArea):
+            layout.addWidget(widget)
+
+    def _addControls(self, layout) -> None:
+        """A panel's own controls, above the image. None by default."""
+
+    def _showTexts(self, status: list[str], origin: list[str]) -> None:
+        self.status.setText("\n".join(map(brief, status)))
+        self.origin.setText("\n".join(map(brief, origin)))
+        self.detailsArea.setTexts([line for line in [*status, *origin] if brief(line) != line])
+        self._keepTextsOnScreen()
+
+    def _keepTextsOnScreen(self) -> None:
+        # Qt's own minimum does not count the lines a text wraps into.
+        self.setMinimumHeight(self.layout().minimumHeightForWidth(self.width()))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._keepTextsOnScreen()
+
+
+def originText(origin: str, detail: str | None) -> str:
+    return f"Data: {ORIGIN_TEXTS.get(origin, origin)}" + (f" - {detail}" if detail else "")
+
+
+class WorkerWindow(Panel):
+    """What both apps show of a worker process: a window, or `embedded` a panel of another."""
 
     TITLE = ""
     closeRequested = Signal()
 
-    def __init__(self, name: str, address: str) -> None:
-        super().__init__()
+    def __init__(self, name: str, address: str, embedded: bool = False) -> None:
         self._name = name
         self._address = address
         self._connected = False
@@ -174,41 +228,13 @@ class WorkerWindow(QWidget):
         # The run on screen: its `finished` event.
         self._shown: worker.WorkerEvent | None = None
         self._fixedStatus: str | None = None
-
-        self.setWindowTitle(f"{name} - {self.TITLE}")
-        self.notice = self._label(NOTICE, "font-weight: bold;")
-        self.previousMark = self._label(
-            PREVIOUS_TEXT, "font-weight: bold; color: black; background: #ffb000; padding: 4px;")
-        # Its place is kept, so the image does not move when it appears.
-        policy = self.previousMark.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)
-        self.previousMark.setSizePolicy(policy)
-        self.previousMark.hide()
-        self.view = ImageView()
-        self.origin = self._label("")
-        self.status = self._label("")
-        layout = QVBoxLayout(self)
-        layout.addWidget(self.notice)
-        self._addControls(layout)
-        layout.addWidget(self.previousMark)
-        layout.addWidget(self.view, 1)
-        layout.addWidget(self.origin)
-        layout.addWidget(self.status)
-        self.details = self._label("")
-        self.detailsArea = DetailsArea(self.details)
-        layout.addWidget(self.detailsArea)
+        title = f"{name} - {self.TITLE}"
+        super().__init__(title if embedded else NOTICE, PREVIOUS_TEXT)
+        self.setWindowTitle(title)
         self.setStatus("Starting.")
-        # Qt's own choice leaves the image little room.
-        self.resize(OPENING_SIZE.boundedTo(self.screen().availableSize() * 0.9))
-
-    @staticmethod
-    def _label(text: str, style: str = "") -> QLabel:
-        label = TextLabel(text)
-        label.setStyleSheet(style)
-        return label
-
-    def _addControls(self, layout) -> None:
-        """An app's own controls, above the image. None by default."""
+        if not embedded:
+            # Qt's own choice leaves the image little room.
+            self.resize(OPENING_SIZE.boundedTo(self.screen().availableSize() * 0.9))
 
     def _pixels(self, outputs: dict):
         """The image to show of one run's."""
@@ -288,27 +314,13 @@ class WorkerWindow(QWidget):
         return lines
 
     def _refresh(self) -> None:
-        lines = self._statusLines()
-        self.status.setText("\n".join(map(brief, lines)))
-        shown = self._shown
-        self.previousMark.setVisible(shown is not None and shown.workId != self._newestWork)
+        shown, origin = self._shown, []
+        self.mark.setVisible(shown is not None and shown.workId != self._newestWork)
         if shown is not None:
-            self.previousMark.setText(PREVIOUS_RUN_TEXT if shown.captureId == self._newestCapture
-                                      else PREVIOUS_TEXT)
-            detail = f" - {shown.detail}" if shown.detail else ""
-            origin = f"Data: {ORIGIN_TEXTS.get(shown.origin, shown.origin)}{detail}"
-            self.origin.setText(f"{brief(origin)}\nCapture {shown.captureId}")
-            lines.append(origin)
-        self.detailsArea.setTexts([line for line in lines if brief(line) != line])
-        self._keepTextsOnScreen()
-
-    def _keepTextsOnScreen(self) -> None:
-        # Qt's own minimum does not count the lines a text wraps into.
-        self.setMinimumHeight(self.layout().minimumHeightForWidth(self.width()))
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._keepTextsOnScreen()
+            self.mark.setText(PREVIOUS_RUN_TEXT if shown.captureId == self._newestCapture
+                              else PREVIOUS_TEXT)
+            origin = [originText(shown.origin, shown.detail), f"Capture {shown.captureId}"]
+        self._showTexts(self._statusLines(), origin)
 
     def showImage(self) -> None:
         if self._shown is not None:
@@ -320,75 +332,59 @@ class WorkerWindow(QWidget):
         self.closeRequested.emit()
 
 
-class WorkerApp(QObject):
-    """One worker process and its window, from the start to the stop."""
+class WorkerRun(QObject):
+    """One worker process and its panel, from the start to the stop."""
 
     # From the process's threads, and from the thread that stops it.
     _event = Signal(object)
     _stopEnded = Signal(bool)
-    # The exit code, once everything has stopped.
+    # The exit code, once the process has stopped.
     done = Signal(int)
 
-    def __init__(self, arguments, processClass, settings: worker.WorkerSettings, processType,
-                 readyText: str, windowType) -> None:
+    def __init__(self, processClass, settings: worker.WorkerSettings, processType,
+                 readyText: str, panel: WorkerWindow, report=print) -> None:
         super().__init__()
-        self._arguments = arguments
         self._settings = settings
         self._readyText = readyText
         self._processClass = processClass
-        self._started = False
-        self._stopping = False
-        self._stopRequests: worker.StopRequests | None = None
+        self._report = report
+        self._refusal: str | None = None
+        self.panel = panel
         queued = Qt.ConnectionType.QueuedConnection
         self._event.connect(self._onEvent, queued)
         self._stopEnded.connect(self._onStopEnded, queued)
-        self.process = processClass(settings, report=print, processType=processType,
+        self.process = processClass(settings, report=report, processType=processType,
                                     onEvent=self._event.emit)
-        self.window = windowType(processClass.NAME,
-                                 f"{settings.distributorHost}:{settings.distributorPort}")
-        self.window.closeRequested.connect(self.requestStop)
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._pollStopRequests)
 
     def start(self) -> None:
-        """Start the process, or show why it cannot; the window then stays until closed."""
-        worker.printPrototypeNotice(self._processClass)
-        refusal = self.process.buildRefusal()
-        if refusal is None:
+        """Start the process, or show why it cannot."""
+        worker.printPrototypeNotice(self._processClass, self._report)
+        self._refusal = self.process.buildRefusal()
+        if self._refusal is None:
             try:
                 self.process.start()
-                self._started = True
             except worker.START_REFUSALS as error:
-                refusal = str(error)
-        self._stopRequests = worker.StopRequests(self._arguments, self._processClass.NAME)
-        self._timer.start(STOP_POLL_MS)
-        if refusal is None:
-            self.window.showStarted()
-            worker.printReady(self._settings, self._readyText)
+                self._refusal = str(error)
+        if self._refusal is None:
+            self.panel.showStarted()
         else:
-            print(f"ERROR: {refusal}")
-            self.window.setStatus(f"{self._processClass.NAME} could not start: {refusal}")
+            self.panel.setStatus(f"{self._processClass.NAME} could not start: {self._refusal}")
+
+    def reportStarted(self) -> None:
+        if self._refusal is None:
+            worker.printReady(self._settings, self._readyText, self._report)
+        else:
+            self._report(f"ERROR: {self._refusal}")
 
     def _onEvent(self, event: worker.WorkerEvent) -> None:
-        self.window.apply(event)
-
-    def _pollStopRequests(self) -> None:
-        # Also what lets Python handle Ctrl+C while Qt waits.
-        if self._stopRequests.requested:
-            if self._stopRequests.stdinClosed:
-                print(worker.STDIN_STOP_LINE)
-            self.requestStop()
+        self.panel.apply(event)
 
     def requestStop(self) -> None:
-        """Stop the process as Ctrl+C does, without holding the window. Once."""
-        if self._stopping:
+        """Stop the process without holding the window. Once."""
+        if self._refusal is not None:
+            self.done.emit(1)
             return
-        self._stopping = True
-        self._timer.stop()
-        if not self._started:
-            self._finish(1)
-            return
-        self.window.setStatus(f"Stopping {self._processClass.NAME}.")
+        self.panel.setStatus(f"Stopping {self._processClass.NAME}.")
         threading.Thread(target=self._stop, name="stop").start()
 
     def _stop(self) -> None:
@@ -399,12 +395,80 @@ class WorkerApp(QObject):
             self._stopEnded.emit(ended)
 
     def _onStopEnded(self, ended: bool) -> None:
-        self._finish(worker.printStopped(self._processClass, ended))
+        self.done.emit(worker.printStopped(self._processClass, ended, self._report))
 
-    def _finish(self, exitCode: int) -> None:
-        if self._stopRequests is not None:
-            self._stopRequests.restore()
-        self.done.emit(exitCode)
+
+class WindowApp(QObject):
+    """A window and the worker processes it shows, until it is closed or asked to stop."""
+
+    # The highest exit code of the processes, once all have stopped.
+    done = Signal(int)
+
+    def __init__(self, arguments, name: str, window, runs: list[WorkerRun]) -> None:
+        super().__init__()
+        self._arguments = arguments
+        self._name = name
+        self._stopping = False
+        self._stopRequests: worker.StopRequests | None = None
+        self._exitCodes: list[int] = []
+        self.window = window
+        self.runs = runs
+        self.window.closeRequested.connect(self.requestStop)
+        for run in runs:
+            run.done.connect(self._onRunDone)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._pollStopRequests)
+
+    def start(self) -> None:
+        """Start the processes. One that cannot start says why, and the window stays."""
+        for run in self.runs:
+            run.start()
+        self._stopRequests = worker.StopRequests(self._arguments, self._name)
+        self._timer.start(STOP_POLL_MS)
+        for run in self.runs:
+            run.reportStarted()
+
+    def _pollStopRequests(self) -> None:
+        # Also what lets Python handle Ctrl+C while Qt waits.
+        if self._stopRequests.requested:
+            if self._stopRequests.stdinClosed:
+                print(worker.STDIN_STOP_LINE)
+            self.requestStop()
+
+    def requestStop(self) -> None:
+        """Stop every process as Ctrl+C does, without holding the window. Once."""
+        if self._stopping:
+            return
+        self._stopping = True
+        self._timer.stop()
+        for run in self.runs:
+            run.requestStop()
+
+    def _onRunDone(self, exitCode: int) -> None:
+        self._exitCodes.append(exitCode)
+        if len(self._exitCodes) == len(self.runs):
+            if self._stopRequests is not None:
+                self._stopRequests.restore()
+            self.done.emit(max(self._exitCodes))
+
+    def run(self, application: QApplication) -> int:
+        # Not `quit`, which asks the window first, and the window refuses.
+        self.done.connect(application.exit, Qt.ConnectionType.QueuedConnection)
+        self.window.show()
+        self.start()
+        return application.exec()
+
+
+class WorkerApp(WindowApp):
+    """One worker process in a window of its own."""
+
+    def __init__(self, arguments, processClass, settings: worker.WorkerSettings, processType,
+                 readyText: str, windowType) -> None:
+        window = windowType(processClass.NAME,
+                            f"{settings.distributorHost}:{settings.distributorPort}")
+        run = WorkerRun(processClass, settings, processType, readyText, window)
+        super().__init__(arguments, processClass.NAME, window, [run])
+        self.process = run.process
 
 
 def runApp(arguments, processClass, settings: worker.WorkerSettings, reclaim, processType,
@@ -413,9 +477,5 @@ def runApp(arguments, processClass, settings: worker.WorkerSettings, reclaim, pr
     if arguments.reclaim_build_lock:
         return worker.reclaimBuildLock(arguments, processClass, reclaim)
     application = QApplication([processClass.NAME])
-    app = WorkerApp(arguments, processClass, settings, processType, readyText, windowType)
-    # Not `quit`, which asks the window first, and the window refuses.
-    app.done.connect(application.exit, Qt.ConnectionType.QueuedConnection)
-    app.window.show()
-    app.start()
-    return application.exec()
+    return WorkerApp(arguments, processClass, settings, processType, readyText,
+                     windowType).run(application)

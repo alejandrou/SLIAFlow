@@ -1,7 +1,12 @@
 [CmdletBinding()]
 param(
-    # Leave the stand-in out: IUMA's acquisition app serves the cube port.
+    # Leave the stand-in out: IUMA's acquisition app serves the cube port. This is
+    # the default with -Start, so that only what is sent from the app is computed.
     [switch]$RealApp,
+
+    # With -Start: use the stand-in, which sends a recorded cube and a live view by
+    # itself. -Cube and -StandInArguments ask for it too.
+    [switch]$StandIn,
 
     # The recorded cube the stand-in sends (default: the stand-in's own, S-N-002-04).
     [string]$Cube = "",
@@ -47,7 +52,25 @@ param(
     # How long the UC2 process is given to end its run and stop by itself
     # before it is killed.
     [ValidateRange(1, 300)]
-    [int]$Uc2StopSec = 20
+    [int]$Uc2StopSec = 20,
+
+    # What uc1_start, uc2_start and stratum_start give: open this window, with all
+    # it needs and the LiveView relay. If a session started this way runs already,
+    # the window is added to it instead. It stops when its last window is closed.
+    [ValidateSet("", "uc1", "uc2", "stratum")]
+    [string]$Start = "",
+
+    # The Python arguments that start the combined window, and how long it is given
+    # to stop, as for UC1 and UC2 above.
+    [string[]]$StratumCommand = @("-m", "stratum_processing.stratum_app"),
+    [ValidateRange(1, 300)]
+    [int]$StratumStopSec = 20,
+
+    # Arguments passed on to the LiveView relay, for example its ports.
+    [string[]]$RelayArguments = @(),
+
+    # Where a session started with -Start is found by the next one.
+    [string]$SessionFolder = ""
 )
 
 # The separated session of ADR-0008: the stand-in for IUMA's app, the HS cube
@@ -61,6 +84,18 @@ param(
 # session says so, reclaims the lock its run left, and goes on without it.
 # Closing its window is a normal end, and leaves no lock. If the stand-in or
 # the distributor ends, the session stops.
+#
+# With -Start (SLIA-058) one window is opened, the LiveView relay (ADR-0009) runs
+# too, and the session ends with its last window. One such session runs at a time:
+# it holds session.lock in build\session open. A second -Start finds it held, leaves
+# <its process ID>.request there, and the running session opens the window and
+# answers in <its process ID>.answer. So one session owns every process, however
+# many consoles asked for one. Without LiveView the session goes on.
+#
+# The relay and the combined window are given the same token, new in each session. The
+# relay gives it to the window first, and the window shows no picture from a sender
+# that did not: another program at the relay's port is never taken for the live view.
+# If the relay cannot start, the window is told why and shows that.
 #
 # The UC1 and UC2 processes are asked to stop first: the standard input of
 # each, which only this session holds, is closed, and each kills its run,
@@ -158,7 +193,7 @@ function Stop-ProcessTree {
 
 function Start-SessionProcess {
     param([string]$Label, [string]$Folder, [string[]]$Arguments, [switch]$StopsOnInputClose,
-        [int]$StopSec = 0, [string[]]$ReclaimCommand = @())
+        [int]$StopSec = 0, [string[]]$ReclaimCommand = @(), [switch]$Optional)
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $pythonPath
@@ -187,15 +222,20 @@ function Start-SessionProcess {
         Label = $Label
         Process = $process
         StopsOnInputClose = [bool]$StopsOnInputClose
+        # The session goes on without it.
+        Optional = [bool]$Optional
         StopSec = $StopSec
         ReclaimCommand = $ReclaimCommand
         StoppedCleanly = $false
-        # Ended by itself while the session goes on (UC1 or UC2).
+        # Ended by itself while the session goes on (a window, or the relay).
         Ended = $false
         LockReclaimed = $false
         # Whether a line was read from it, and its interpreter then recorded.
         HasPrinted = $false
         InTree = $false
+        # Whether it said it was ready, and the last error it told.
+        Ready = $false
+        LastError = ""
         Readers = @(
             [pscustomobject]@{ Reader = $process.StandardOutput; Line = $process.StandardOutput.ReadLineAsync() },
             [pscustomobject]@{ Reader = $process.StandardError; Line = $process.StandardError.ReadLineAsync() }
@@ -217,6 +257,12 @@ function Show-Lines {
                 break
             }
             $Session.HasPrinted = $true
+            if ($line -match '^(\[[\w-]+\] )?ready\b') {
+                $Session.Ready = $true
+            }
+            elseif ($line -match '^(?:\[[\w-]+\] )?ERROR: (.+)$') {
+                $Session.LastError = $Matches[1]
+            }
             if ($line.StartsWith("[")) {
                 Write-Host $line
             }
@@ -316,13 +362,151 @@ function Restore-BuildLocks {
     }
 }
 
+# What the combined window is told of the relay, once it listens or has ended: the
+# session's token, and why there is no live view if it could not start. A relay that
+# takes longer is not waited for: the window tries again, and the token still holds.
+function Get-LiveArguments {
+    $relay = $sessions | Where-Object { $_.Label -eq "live-relay" } | Select-Object -First 1
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $open = $true
+    while ($open -and -not $relay.Ready -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 50
+        $open = Show-Lines -Session $relay
+    }
+    if (-not $open) {
+        # Its output has ended, and so has it, or it is about to.
+        [void]$relay.Process.WaitForExit(5000)
+    }
+    "--live-token"
+    $liveToken
+    if ($relay.Process.HasExited) {
+        "--live-error"
+        if ($relay.LastError) { $relay.LastError } else { "It ended with exit code $($relay.Process.ExitCode)." }
+    }
+}
+
+# Starts one window's process: "uc1", "uc2" or "stratum", with both. It keeps trying
+# until the distributor serves its port (18952 and 18953); Slicer reads the results
+# on 18954 and 18956.
+function Start-WindowProcess {
+    param([string]$Label)
+
+    $command, $stopSec = switch ($Label) {
+        "uc1" { $Uc1Command, $Uc1StopSec }
+        "uc2" { $Uc2Command, $Uc2StopSec }
+        "stratum" { $StratumCommand, $StratumStopSec }
+    }
+    $liveArguments = if ($Label -eq "stratum") { @(Get-LiveArguments) } else { @() }
+    $sessions.Add((Start-SessionProcess -Label $Label -Folder "tools\processing" -StopsOnInputClose -StopSec $stopSec -ReclaimCommand $command -Arguments (
+        @($command) + @("--stop-on-stdin-close") + $liveArguments)))
+}
+
+# Why a window cannot be added to this session, or nothing.
+function Get-WindowRefusal {
+    param([string]$Label)
+
+    $open = @($sessions | Where-Object { $_.StopsOnInputClose -and -not $_.Ended } | ForEach-Object { $_.Label })
+    if ($open -contains $Label) {
+        return "The $Label window is open already."
+    }
+    if ($open -contains "stratum") {
+        return "The $Label is in the combined window already."
+    }
+    if ($Label -eq "stratum" -and $open.Count -gt 0) {
+        return "The combined window runs UC1 and UC2 itself: close the $($open -join ' and ') window first."
+    }
+}
+
+# Opens the windows other consoles asked for, and answers each.
+function Receive-WindowRequests {
+    foreach ($request in @(Get-ChildItem -LiteralPath $SessionFolder -Filter "*.request" -File)) {
+        try {
+            $label = [System.IO.File]::ReadAllText($request.FullName).Trim()
+            Remove-Item -LiteralPath $request.FullName
+        }
+        catch [System.IO.IOException] {
+            continue
+        }
+        # Of a console that was closed while it waited: nobody wants it any more.
+        if ($request.BaseName -notmatch '^\d+$' -or
+            $null -eq (Get-Process -Id $request.BaseName -ErrorAction SilentlyContinue) -or
+            $label -notin @("uc1", "uc2", "stratum")) {
+            continue
+        }
+        $refusal = Get-WindowRefusal -Label $label
+        if (-not $refusal) {
+            Start-WindowProcess -Label $label
+        }
+        Write-SessionFile -Name "$($request.BaseName).answer" -Text "$refusal"
+    }
+}
+
+# Whole or not at all, for a reader that looks at any time.
+function Write-SessionFile {
+    param([string]$Name, [string]$Text)
+
+    $path = Join-Path $SessionFolder $Name
+    [System.IO.File]::WriteAllText("$path.new", $Text)
+    Move-Item -LiteralPath "$path.new" -Destination $path -Force
+}
+
+function Open-SessionLock {
+    try {
+        return [System.IO.File]::Open((Join-Path $SessionFolder "session.lock"), "OpenOrCreate", "ReadWrite", "None")
+    }
+    catch [System.IO.IOException] {
+        return $null
+    }
+}
+
+$sessionLock = $null
+if ($Start) {
+    if (-not $SessionFolder) {
+        $SessionFolder = Join-Path $repositoryRoot "build\session"
+    }
+    [void](New-Item -ItemType Directory -Force -Path $SessionFolder)
+    $sessionLock = Open-SessionLock
+    if ($null -eq $sessionLock) {
+        $answer = Join-Path $SessionFolder "$PID.answer"
+        Remove-Item -LiteralPath $answer -ErrorAction SilentlyContinue
+        Write-SessionFile -Name "$PID.request" -Text $Start
+        # The running session answers at once, unless it is stopping. Then this one
+        # takes its place as soon as it has stopped.
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while ($null -eq $sessionLock -and -not (Test-Path -LiteralPath $answer) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+            $sessionLock = Open-SessionLock
+        }
+        Remove-Item -LiteralPath (Join-Path $SessionFolder "$PID.request") -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $answer) {
+            if ($null -ne $sessionLock) {
+                $sessionLock.Dispose()
+            }
+            $refusal = [System.IO.File]::ReadAllText($answer)
+            Remove-Item -LiteralPath $answer
+            if ($refusal) {
+                Write-Host "[session] $refusal" -ForegroundColor Red
+                exit 1
+            }
+            Write-Host "[session] Added the $Start window to the session that runs already. Its lines are in that session's console, and its cube source stays as it was."
+            exit 0
+        }
+        if ($null -eq $sessionLock) {
+            Write-Host "[session] ERROR: a session runs already and did not answer. Close its windows, or press Ctrl+C in its console." -ForegroundColor Red
+            exit 1
+        }
+    }
+}
+
 $tree = [System.Collections.Generic.Dictionary[int, object]]::new()
 $sessions = [System.Collections.Generic.List[object]]::new()
 $exitCode = 0
+$liveToken = [guid]::NewGuid().ToString("N")
+$useStandIn = -not $RealApp -and (-not $Start -or $StandIn -or $Cube -or $StandInArguments.Count -gt 0)
 
 Write-Host "[session] Prototype software, not clinically validated."
 try {
-    if (-not $RealApp) {
+    if ($useStandIn) {
         $standInCommand = @("-m", "stratum_sim.iuma_app_standin", "--base-port", "$($AppPort - 2)")
         if ($Cube) {
             # Relative to PowerShell's current location, which .NET's current
@@ -334,31 +518,37 @@ try {
         $sessions.Add((Start-SessionProcess -Label "stand-in" -Folder "tools\simulators" -Arguments $standInCommand))
     }
     else {
-        Write-Host "[session] -RealApp: IUMA's app is to serve its HS cube port on ${AppHost}:$AppPort."
+        Write-Host "[session] No stand-in: waiting for IUMA's app to serve its HS cube port on ${AppHost}:$AppPort. In the app: Load HS Cube, then Send Capture."
     }
     $sessions.Add((Start-SessionProcess -Label "distributor" -Folder "tools\processing" -Arguments (@(
         "-m", "stratum_processing.distributor", "--app-host", $AppHost, "--app-port", "$AppPort") + $DistributorArguments)))
-    if (-not $NoUc1) {
-        # It connects to the distributor's UC1 port, 18952, and keeps trying
-        # until the distributor serves it; Slicer reads its images on 18954.
-        $sessions.Add((Start-SessionProcess -Label "uc1" -Folder "tools\processing" -StopsOnInputClose -StopSec $Uc1StopSec -ReclaimCommand $Uc1Command -Arguments (
-            @($Uc1Command) + @("--stop-on-stdin-close"))))
+    if ($Start) {
+        # LiveView is the app's base port, two below its HS cube port.
+        $sessions.Add((Start-SessionProcess -Label "live-relay" -Folder "tools\processing" -Optional -Arguments (@(
+            "-m", "stratum_processing.live_relay", "--app-host", $AppHost, "--app-port", "$($AppPort - 2)", "--token", $liveToken) + $RelayArguments)))
+        Start-WindowProcess -Label $Start
+        Write-Host "[session] In Slicer, set the LiveView port to 18957. Close the last window, or press Ctrl+C here, to stop everything."
     }
     else {
-        Write-Host "[session] -NoUc1: start the UC1 app from a console of its own."
+        if (-not $NoUc1) {
+            Start-WindowProcess -Label "uc1"
+        }
+        else {
+            Write-Host "[session] -NoUc1: start the UC1 app from a console of its own."
+        }
+        if (-not $NoUc2) {
+            Start-WindowProcess -Label "uc2"
+        }
+        else {
+            Write-Host "[session] -NoUc2: start the UC2 app from a console of its own."
+        }
+        Write-Host "[session] Press Ctrl+C to stop the session."
     }
-    if (-not $NoUc2) {
-        # It connects to the distributor's UC2 port, 18953, and keeps trying
-        # until the distributor serves it; Slicer reads its maps on 18956.
-        $sessions.Add((Start-SessionProcess -Label "uc2" -Folder "tools\processing" -StopsOnInputClose -StopSec $Uc2StopSec -ReclaimCommand $Uc2Command -Arguments (
-            @($Uc2Command) + @("--stop-on-stdin-close"))))
-    }
-    else {
-        Write-Host "[session] -NoUc2: start the UC2 app from a console of its own."
-    }
-    Write-Host "[session] Press Ctrl+C to stop the session."
 
     while ($true) {
+        if ($Start) {
+            Receive-WindowRequests
+        }
         foreach ($session in $sessions) {
             if ($session.Ended) {
                 continue
@@ -373,7 +563,10 @@ try {
             if (-not $open -and $session.Process.HasExited -and $session.StopsOnInputClose) {
                 $session.Ended = $true
                 $session.StoppedCleanly = ($session.Process.ExitCode -eq 0)
-                if ($session.StoppedCleanly) {
+                if ($session.StoppedCleanly -and $Start) {
+                    Write-Host "[session] The $($session.Label) was closed."
+                }
+                elseif ($session.StoppedCleanly) {
                     Write-Host "[session] The $($session.Label) was closed. The session goes on without it; it can be started again from a console of its own."
                 }
                 else {
@@ -383,6 +576,10 @@ try {
                 Update-ProcessTree -Tree $tree
                 Restore-BuildLocks -Sessions @($session)
             }
+            elseif (-not $open -and $session.Process.HasExited -and $session.Optional) {
+                $session.Ended = $true
+                Write-Host "[session] WARNING: the $($session.Label) ended with exit code $($session.Process.ExitCode). The session goes on without it. A live view that Slicer still shows is not from this session." -ForegroundColor Red
+            }
             elseif (-not $open -and $session.Process.HasExited) {
                 Write-Host "[session] The $($session.Label) ended with exit code $($session.Process.ExitCode); stopping the session." -ForegroundColor Red
                 $exitCode = 1
@@ -390,6 +587,14 @@ try {
         }
         if ($exitCode -ne 0) {
             break
+        }
+        if ($Start) {
+            $windows = @($sessions | Where-Object { $_.StopsOnInputClose })
+            if (@($windows | Where-Object { -not $_.Ended }).Count -eq 0) {
+                Write-Host "[session] The last window was closed; stopping the session."
+                $exitCode = [int](-not $windows[-1].StoppedCleanly)
+                break
+            }
         }
         Start-Sleep -Milliseconds 50
     }
@@ -402,6 +607,9 @@ finally {
         [void](Show-Lines -Session $session)
     }
     Restore-BuildLocks -Sessions $sessions
+    if ($null -ne $sessionLock) {
+        $sessionLock.Dispose()
+    }
     Write-Host "[session] stopped."
 }
 exit $exitCode

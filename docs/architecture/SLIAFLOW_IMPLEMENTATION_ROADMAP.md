@@ -148,10 +148,12 @@ the processes; both were accepted on 2026-12-21 (`SLIA-046`). Until
 app or stand-in --18946--> distributor --18951--> Slicer
                                        --18952--> UC1 --18954--> Slicer
                                        --18953--> UC2 --18956--> Slicer
-app or stand-in --18944 LiveView, 18945 stereo--> Slicer
+app or stand-in --18944 LiveView--> relay --18957--> Slicer
+                                         --18958--> combined window
+app or stand-in --18945 stereo--> Slicer
 ```
 
-The nine cards, in this order:
+The ten cards, in this order:
 
 | Card | Step |
 | --- | --- |
@@ -160,6 +162,7 @@ The nine cards, in this order:
 | `SLIA-048` | UC2 as a separate process, its map shown in Slicer |
 | `SLIA-049` | UC1 as a separate process, its five images shown in Slicer |
 | `SLIA-057` | UC1 and UC2 as two desktop apps, each with its own window |
+| `SLIA-058` | Short start commands, a LiveView relay, and one window with the live view, UC1 and UC2 (`ADR-0009`) |
 | `SLIA-052` | The separated session under failures and over a long session |
 | `SLIA-050` | Comparison with the in-Slicer runs on every capture, then their removal |
 | `SLIA-051` | Calibration of the app's raw cube in the distributor |

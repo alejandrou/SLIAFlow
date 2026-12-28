@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy
+import shiboken6
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -61,8 +62,25 @@ CONTROLS = (QAbstractButton, QAbstractSlider, QAbstractSpinBox, QComboBox, QLine
 ADDRESS = "127.0.0.1:1"
 
 
-def qtApplication() -> QApplication:
+def qtApplication(test: unittest.TestCase, *objects) -> QApplication:
+    """Qt's application, for a test that leaves no Qt object behind.
+
+    After the cleanups the test adds from here on, every window and `objects`, which are
+    in none, are destroyed on this thread. Left to Python, they are destroyed by
+    whichever thread it collects garbage on, and that crashes Qt if it is running.
+    """
+    if not hasattr(test, "qtObjects"):
+        test.qtObjects = []
+        test.addCleanup(destroyQtObjects, test.qtObjects)
+    test.qtObjects.extend(objects)
     return QApplication.instance() or QApplication(["tests"])
+
+
+def destroyQtObjects(objects: list) -> None:
+    for thing in [*objects, *QApplication.topLevelWidgets()]:
+        if shiboken6.isValid(thing):
+            shiboken6.delete(thing)
+    objects.clear()
 
 
 def pixelsOf(image: QImage) -> numpy.ndarray:
@@ -119,7 +137,7 @@ class WindowTest(unittest.TestCase):
     """The windows alone, told events by the test."""
 
     def setUp(self) -> None:
-        self.application = qtApplication()
+        self.application = qtApplication(self)
 
     def show(self, windowType):
         shown = windowType("UC1" if windowType is uc1_app.Uc1Window else "UC2", ADDRESS)
@@ -203,7 +221,7 @@ class WindowTest(unittest.TestCase):
                 for _round in range(3):  # The scroll bar takes its place after the text.
                     self.application.processEvents()
                 bar.setValue(bar.maximum() if place == "bottom" else 0)
-                for label in (shown.notice, shown.origin, shown.status):
+                for label in (shown.heading, shown.origin, shown.status):
                     self.assertOnScreen(shown, label)
                 self.assertIn("Data: ", shown.origin.text())
                 self.assertIn(f"Capture {capture}", shown.origin.text())
@@ -385,11 +403,12 @@ class AppMixin:
     """Runs a `WorkerApp` of the test case's process in the test's Qt loop."""
 
     def startApp(self, module, processClass, settings, windowType, processType):
-        self.application = qtApplication()
+        self.application = qtApplication(self)
         self.report = []
         arguments = argparse.Namespace(stop_on_stdin_close=False, duration=None)
         app = window.WorkerApp(arguments, processClass, settings, processType, "a test",
                                windowType)
+        qtApplication(self, app, *app.runs)
         app.exitCodes = []
         app.done.connect(app.exitCodes.append)
         self.addCleanup(app.window.hide)
