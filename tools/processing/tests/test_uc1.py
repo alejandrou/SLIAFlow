@@ -21,6 +21,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -671,7 +672,12 @@ class SessionStopTest(Uc1TestCase):
                                capture_output=True)
 
             if killUc1First:
-                kill("uc1")
+                # UC1 before its program, which `taskkill /T` may end first: UC1
+                # would see that and release the lock itself.
+                owner = int(uc1Run.readLockRecord(self.buildRoot / LOCK)["owner"])
+                ((program, _folder),) = self.runs()
+                os.kill(owner, signal.SIGTERM)
+                os.kill(int(program), signal.SIGTERM)
                 self.waitUntil(lambda: session.poll() is not None
                                or any("it is deleted" in line for line in list(lines)),
                                "the session to reclaim UC1's lock")
