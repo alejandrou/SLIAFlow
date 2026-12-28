@@ -321,6 +321,9 @@ class WorkTest(Uc2TestCase):
         firstId, _ = self.sendCube(cubeValues(11))
         client.waitFor(lambda c: self.statuses(c, "running"), "the first run")
         secondId, _ = self.sendCube(cubeValues(12))
+        # Two cubes within one poll of the reader would leave only the third to the queue.
+        self.waitUntil(lambda: any(f"Cube received: capture {secondId}" in line
+                                   for line in self.report), "the second cube to be queued")
         thirdId, _ = self.sendCube(cubeValues(13))
         client.waitFor(lambda c: len(self.maps(c)) == 2, "two maps")
         self.assertEqual([image.metadata[CAPTURE_ID] for image in self.maps(client)],

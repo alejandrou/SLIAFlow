@@ -8,7 +8,9 @@ written by the test, standing for no imagery.
 
 from __future__ import annotations
 
+import itertools
 import os
+import random
 import socket
 import struct
 import subprocess
@@ -29,6 +31,13 @@ WAIT_SEC = 30.0
 STAND_IN_READY_LINE = "[stand-in] ready. Press Ctrl+C to stop."
 PORT_TAKEN_TEXT = "already being served"
 START_ATTEMPTS = 3
+
+# Where `freeBasePort` looks: below 49152, from which Windows hands out ports to
+# any program that asks for a free one, and above the ports SLIAFlow uses. A random
+# start keeps two test runs apart; no port is offered twice in one run.
+_TEST_PORTS = range(20000, 49000, 3)
+_firstTestPort = random.randrange(len(_TEST_PORTS))
+_testPorts = itertools.cycle((*_TEST_PORTS[_firstTestPort:], *_TEST_PORTS[:_firstTestPort]))
 
 _HEADER = struct.Struct("> H 12s 20s I I Q Q")
 _IMAGE_HEADER = struct.Struct("> H B B B B 3H 12f 3H 3H")
@@ -383,12 +392,8 @@ def processAlive(processId: int) -> bool:
 
 def freeBasePort() -> int:
     """A port P with P, P + 1 and P + 2 free at this moment."""
-    for _attempt in range(50):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            base = probe.getsockname()[1]
-        if base + 2 > 65535:
-            continue
+    for _attempt in range(500):
+        base = next(_testPorts)
         held = []
         try:
             for offset in range(3):
