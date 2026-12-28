@@ -308,6 +308,77 @@ cd tools\processing
 
 How the session script stops the UC2 process is checked by the tests, below.
 
+## The start commands
+
+From the repository root, in any terminal (`SLIA-058`):
+
+```powershell
+.\uc1_start
+.\uc2_start
+.\stratum_start
+```
+
+They open the UC1 window, the UC2 window, or one window with the live view, UC1 and
+UC2. Each also starts, without a window, what it needs: the distributor and the
+LiveView relay. **In Slicer, set the LiveView port to 18957**, the relay's.
+
+- They compute only what IUMA's app sends: open the window first, then in the app use
+  Load HS Cube and Send Capture. The app sends nothing on loading alone.
+- To work without the app, `-StandIn` runs the stand-in, which sends a recorded
+  capture and a live view by itself. `-Cube <header>` does so with that capture.
+- With a session running, `.\uc2_start` adds its window to it and returns; the lines
+  are in the first terminal. A window that is open is not opened twice, and the
+  combined window, which runs UC1 and UC2 itself, does not open beside either.
+- Closing a window leaves the others working. Closing the last one, or Ctrl+C in the
+  first terminal, stops everything.
+- PowerShell needs the `.\`. To type `uc1_start` alone, add the repository's folder to
+  your user path once, in Windows' "Edit environment variables for your account".
+
+They run `run-separated-session.ps1 -Start uc1`, `uc2` or `stratum`. The running
+session is found through `build\session`.
+
+## The combined window and the relay
+
+`stratum_processing.stratum_app` shows the live view, UC1 and UC2 beside each other.
+UC1 and UC2 are the same processes and panels as in their own windows, below, inside
+one program: if that program crashes, both end. One that cannot start, or fails, says
+so in its panel, and the rest goes on.
+
+The live view says `NOT LIVE` above the picture 2 seconds after its first byte reached
+the relay, if no newer one has come, or once the connection is lost, with the time of the
+last one. A picture held up on its way is therefore not live when it is whole. The app
+sends no live view while it captures, so the mark is expected then. After a new
+connection the last picture stays marked until the next one arrives. Rows are shown first at the top, as sent.
+
+The window shows pictures only from its session's relay. The session gives both the same
+token, and the relay sends it to the window before any frame; whatever else answers at
+the port is refused, and the panel says so. If the relay cannot start, for example
+because its port is held, the panel says why, and UC1 and UC2 go on. Slicer does not
+check the token: when the session warns that the relay ended, a live view that Slicer
+still shows is not from this session.
+
+`stratum_processing.live_relay` is the one client of the app's LiveView port (18944,
+`ADR-0009`). It passes each frame on, byte for byte, to Slicer (18957) and to the
+combined window (18958), and keeps only the newest for each: a slow viewer misses
+frames and never delays the other. It leaves out a frame that is 2 seconds old
+before it is passed on, counted from its first byte, and says so if the app was that
+slow; it tells the window the age of each one it sends. Slicer gets no age: a frame held
+up between the relay and Slicer still looks new there. When the app's connection is lost it disconnects
+both, which is how Slicer knows that its picture is old. Neither the relay nor the
+window checks a frame's CRC: at full size it would take about 0.13 s a frame.
+
+Measured on 2026-12-24 on this laptop, one run each:
+
+| Run | Result |
+| --- | --- |
+| `measure_live_relay.py`, 4096 x 3000 RGB (36 MB), 10 a second | both viewers 10.0 a second, none skipped, longest gap 0.16 s |
+| The same, the second viewer waiting 1 s after each frame | first viewer 10.0 a second, none skipped; second 0.9 a second, always the newest |
+| `stratum_start -StandIn`, real builds, S-N-002-04, stand-in frames of 1080 x 1080 | LiveView on Slicer's port 10.0 a second; UC1's result 34 s after the start |
+| The same session with frames of 4096 x 3000 | LiveView on Slicer's port 10.0 a second, longest gap 0.23 s; UC1's result 42 s after the start |
+
+IUMA's app has not been tried with the relay: its own frame rate and size are not
+measured.
+
 ## The windows
 
 The UC1 app and the UC2 app (`SLIA-057`) are the two processes above, each with
@@ -471,6 +542,11 @@ image out on demand. Its `SessionStopTest` runs the session with `-NoUc2`.
 `test_windows.py` checks the two windows in Qt's offscreen mode, with the same
 fake programs: alone, on the processes, and in a session where one app ends
 first.
+`test_live_relay.py` checks the relay and its reader on 127.0.0.1, with a stalled, a
+late and a leaving viewer, an app that goes and comes back, and senders that are not the
+relay. `test_stratum.py` checks the combined window and its processes, the lines that
+threads print at the same time, and the start commands' session: joining it, closing its
+windows in turn, losing the relay, and a relay port that another program holds.
 `test_distributor.py` runs the distributor in the test process against
 a raw sender or the stand-in, with consumers that read the wire through a
 parser of their own, on 127.0.0.1 only; one test drives a single consumer port

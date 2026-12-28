@@ -150,7 +150,7 @@ class ConsumerLink:
 
     def stop(self) -> None:
         self._stopRequested.set()
-        self._end("the distributor stopped")
+        self._end("this side stopped")
         with self._condition:
             self._condition.notify_all()
         if self._thread is not None:
@@ -180,6 +180,10 @@ class ConsumerLink:
             self._condition.notify_all()
         if displaced is not None:
             self._onSkipped(self, displaced, "a newer offer replaced it before it was sent")
+
+    def disconnect(self, reason: str) -> None:
+        """Close the client's connection, if any; the port goes on accepting."""
+        self._end(reason)
 
     def sendControl(self, data: bytes) -> None:
         """Send a status or a reply before the next band; dropped if no client is connected."""

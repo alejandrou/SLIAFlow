@@ -702,26 +702,39 @@ class WorkerProcess:
 
 
 class PrefixedLines:
-    """A text stream that starts every line it writes with a process's label."""
+    """A text stream that starts every line it writes with a process's label.
 
-    def __init__(self, stream, prefix: str) -> None:
+    A line that has it already, or one of `others`, is left as it is. Each thread's
+    text is held until its line is whole, and the line is written in one step: `print`
+    writes its parts one by one, and the lines of two threads would mix.
+    """
+
+    def __init__(self, stream, prefix: str, *others: str) -> None:
         self._stream = stream
         self._prefix = prefix
-        self._atLineStart = True
+        self._labels = (prefix, *others)
         self._lock = threading.Lock()
+        # Each thread's line that has not ended yet.
+        self._begun = threading.local()
 
     def write(self, text: str) -> int:
-        with self._lock:
-            for piece in text.splitlines(keepends=True):
-                if self._atLineStart and piece.strip() and not piece.startswith(self._prefix):
-                    self._stream.write(f"{self._prefix} ")
-                self._stream.write(piece)
-                self._atLineStart = piece.endswith("\n")
-            self._stream.flush()
+        whole, newline, rest = (getattr(self._begun, "text", "") + text).rpartition("\n")
+        self._begun.text = rest
+        if newline:
+            self._writeLines(whole + newline)
         return len(text)
 
     def flush(self) -> None:
-        self._stream.flush()
+        """Also write what this thread has begun, as a line: nothing is lost at the end."""
+        rest, self._begun.text = getattr(self._begun, "text", ""), ""
+        self._writeLines(rest + "\n" if rest else "")
+
+    def _writeLines(self, text: str) -> None:
+        lines = [line if not line.strip() or line.startswith(self._labels)
+                 else f"{self._prefix} {line}" for line in text.splitlines(keepends=True)]
+        with self._lock:
+            self._stream.write("".join(lines))
+            self._stream.flush()
 
 
 def parseArguments(argv, defaults: WorkerSettings, name: str, program: str, buildHint: str,
@@ -818,29 +831,29 @@ def reclaimBuildLock(arguments, processClass, reclaim) -> int:
     return 0 if done else 1
 
 
-def printPrototypeNotice(processClass) -> None:
-    print(f"Prototype software, not clinically validated. Its {processClass.RESULTS_NOUN} are "
-          "not validated.")
+def printPrototypeNotice(processClass, report=print) -> None:
+    report(f"Prototype software, not clinically validated. Its {processClass.RESULTS_NOUN} are "
+           "not validated.")
 
 
-def printReady(settings: WorkerSettings, readyText: str) -> None:
-    print(f"Reading cubes from the distributor at {settings.distributorHost}:"
-          f"{settings.distributorPort}; {readyText}; cubes written to "
-          f"{Path(settings.workRoot) / workCube.WORK_CUBE_NAME}; a run is killed after "
-          f"{settings.timeoutSec:g} s.")
-    print(READY_LINE)
+def printReady(settings: WorkerSettings, readyText: str, report=print) -> None:
+    report(f"Reading cubes from the distributor at {settings.distributorHost}:"
+           f"{settings.distributorPort}; {readyText}; cubes written to "
+           f"{Path(settings.workRoot) / workCube.WORK_CUBE_NAME}; a run is killed after "
+           f"{settings.timeoutSec:g} s.")
+    report(READY_LINE)
 
 
-def printStopped(processClass, ended: bool) -> int:
+def printStopped(processClass, ended: bool, report=print) -> int:
     """The closing lines after `stop` gave `ended`, and the exit code."""
     peak = peakProcessMemory()
     if peak is not None:
-        print(f"Peak memory: working set {peak[0] / 1024**2:.0f} MB, private "
-              f"{peak[1] / 1024**2:.0f} MB.")
+        report(f"Peak memory: working set {peak[0] / 1024**2:.0f} MB, private "
+               f"{peak[1] / 1024**2:.0f} MB.")
     if not ended:
-        print(f"stopped, but {processClass.NAME} may still be running.")
+        report(f"stopped, but {processClass.NAME} may still be running.")
         return 1
-    print("stopped.")
+    report("stopped.")
     return 0
 
 
@@ -868,7 +881,7 @@ def runCommandLine(arguments, processClass, settings: WorkerSettings, reclaim, p
     return printStopped(processClass, process.stop())
 
 
-def prefixOutput(prefix: str) -> None:
-    """Start every line printed from here on with `prefix`."""
-    sys.stdout = PrefixedLines(sys.stdout, prefix)
-    sys.stderr = PrefixedLines(sys.stderr, prefix)
+def prefixOutput(prefix: str, *others: str) -> None:
+    """Start every line printed from here on with `prefix`, unless it starts with one of `others`."""
+    sys.stdout = PrefixedLines(sys.stdout, prefix, *others)
+    sys.stderr = PrefixedLines(sys.stderr, prefix, *others)

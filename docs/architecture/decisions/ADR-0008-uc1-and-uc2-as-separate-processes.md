@@ -6,6 +6,7 @@ date: 2026-12-21
 accepted: 2026-12-21
 related_tasks: SLIA-046, SLIA-047, SLIA-048, SLIA-049, SLIA-050, SLIA-051, SLIA-052, SLIA-053
 supersedes: ADR-0003 (decisions 1 and 2 and capture-ID scope in decision 5), ADR-0004 (HS Cube client and processing path in decision 2), ADR-0006 (Slicer-side recorded-capture selection in decision 1, effective at SLIA-050)
+superseded_in_part_by: ADR-0009
 ---
 
 # ADR-0008 - UC1 and UC2 as separate processes, fed by one distributor of the app's cube
@@ -31,6 +32,10 @@ requires an approved task-card update before that file is edited.
 
 The message contract that goes with this decision is
 `docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md`.
+
+Superseded in part by `ADR-0009` on 2026-12-24, accepted when `SLIA-058` was
+started: in decision 2, LiveView goes through a relay to Slicer and to the combined
+window; in decision 1, that window runs the UC1 and the UC2 process in one program.
 
 ## Context
 

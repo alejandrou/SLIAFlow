@@ -53,6 +53,8 @@ def readCube(folder: Path) -> numpy.ndarray:
 def runUc2Process(arguments, app: bool = False) -> int:
     """The UC2 process, or with `app` the UC2 app, starting this file in place of UC2's program."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    # First: `stratum_processing` puts tools/simulators, which has a `tests` too, on the path.
+    from tests import support  # noqa: I001
     from stratum_processing import child_process, uc2, worker
 
     class FakeProgram(child_process.PopenProcess):
@@ -64,7 +66,7 @@ def runUc2Process(arguments, app: bool = False) -> int:
         worker._watchStdin = lambda closed: None
     if app:
         from stratum_processing import uc2_app
-
+        support.closeWhenFileExists("FAKE_UC2_CLOSE_FILE")
         return uc2_app.main(arguments, processType=FakeProgram)
     return uc2.main(arguments, processType=FakeProgram)
 

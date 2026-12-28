@@ -219,12 +219,26 @@ class Consumer:
                              f"{[(m.messageType, m.deviceName, m.text) for m in self.snapshot()]}")
 
 
-class RawSender:
-    """A one-client server on a free local port, standing for the app: sends what it is given."""
+def closeWhenFileExists(variable: str) -> None:
+    """Have this process stop, as when its window is closed, once the file named there exists."""
+    from stratum_processing import worker
 
-    def __init__(self) -> None:
+    path = os.environ.get(variable)
+    if path:
+        asked = worker.StopRequests.requested
+        worker.StopRequests.requested = property(
+            lambda requests: asked.fget(requests) or os.path.exists(path))
+
+
+class RawSender:
+    """A one-client server on a local port, a free one by default, standing for the app.
+
+    It sends what it is given.
+    """
+
+    def __init__(self, port: int = 0) -> None:
         self._listener = socket.socket()
-        self._listener.bind(("127.0.0.1", 0))
+        self._listener.bind(("127.0.0.1", port))
         self._listener.listen(1)
         self.port = self._listener.getsockname()[1]
         self._client = None
@@ -237,6 +251,11 @@ class RawSender:
         except OSError:
             return
         self._accepted.set()
+
+    @property
+    def reached(self) -> bool:
+        """Whether a client is, or was last, connected."""
+        return self._accepted.is_set()
 
     def send(self, *messages: bytes) -> None:
         if not self._accepted.wait(WAIT_SEC):

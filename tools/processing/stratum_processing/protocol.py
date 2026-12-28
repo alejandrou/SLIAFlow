@@ -13,6 +13,18 @@ CONTRACT_VERSION = "1.0"
 
 # Section 1: the ports. The app's HS cube port is its base port + 2.
 APP_CUBE_PORT = 18946
+# LiveView: the app's port, and the relay's for each viewer (SLIA-058, ADR-0009).
+APP_LIVE_PORT = 18944
+LIVE_SLICER_PORT = 18957
+LIVE_WINDOW_PORT = 18958
+# The STRING the relay sends the combined window before any frame: its text is the
+# session's token, or "-" for a relay and a window started by hand.
+LIVE_RELAY_DEVICE_NAME = "LiveRelay"
+NO_LIVE_TOKEN = "-"
+# The STRING before each frame on that link: the frame's age then, in seconds.
+LIVE_AGE_DEVICE_NAME = "LiveAge"
+# A picture is live for this long from the arrival of its first byte from the app.
+LIVE_SEC = 2.0
 SLICER_PORT = 18951
 UC1_PORT = 18952
 UC2_PORT = 18953

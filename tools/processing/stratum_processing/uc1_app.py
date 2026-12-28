@@ -41,9 +41,9 @@ class Uc1Window(window.WorkerWindow):
         for fileName, name, _meaning in OUTPUTS:
             self.selector.addItem(name, fileName)
         self.selector.setCurrentIndex(self.selector.findData(DEFAULT_OUTPUT))
-        self.meaning = self._label("")
+        self.meaning = window.textLabel("")
         row = QHBoxLayout()
-        row.addWidget(self._label("Image:"))
+        row.addWidget(window.textLabel("Image:"))
         row.addWidget(self.selector)
         row.addWidget(self.meaning, 1)
         layout.addLayout(row)

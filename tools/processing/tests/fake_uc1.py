@@ -74,6 +74,8 @@ def bmpBytes(rgb: numpy.ndarray) -> bytes:
 def runUc1Process(arguments, app: bool = False) -> int:
     """The UC1 process, or with `app` the UC1 app, starting this file in place of UC1's program."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    # First: `stratum_processing` puts tools/simulators, which has a `tests` too, on the path.
+    from tests import support  # noqa: I001
     from stratum_processing import child_process, uc1, worker
 
     class FakeProgram(child_process.PopenProcess):
@@ -85,7 +87,7 @@ def runUc1Process(arguments, app: bool = False) -> int:
         worker._watchStdin = lambda closed: None
     if app:
         from stratum_processing import uc1_app
-
+        support.closeWhenFileExists("FAKE_UC1_CLOSE_FILE")
         return uc1_app.main(arguments, processType=FakeProgram)
     return uc1.main(arguments, processType=FakeProgram)
 

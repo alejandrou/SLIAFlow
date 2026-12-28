@@ -287,7 +287,9 @@ distributor instead of the app, and shows the distributor's
 distributor's. `scripts/development/run-separated-session.ps1` starts the
 stand-in or points at the real app, together with the distributor and the UC1
 and UC2 apps, each with a window that shows its result outside Slicer
-(`SLIA-057`); see `tools/processing/README.md`.
+(`SLIA-057`); see `tools/processing/README.md`. In a session started with
+`uc1_start`, `uc2_start` or `stratum_start`, set Slicer's LiveView port to 18957, the
+relay's (`SLIA-058`): the app's own port, 18944, serves one client, and the relay is it.
 
 SLIAFlow and the distributor assemble a cube by the same rule, the contract's
 section 5: bands 1 to N in order on one connection, with the same cube-level
