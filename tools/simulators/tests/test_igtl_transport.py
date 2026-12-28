@@ -195,13 +195,6 @@ class DependencyConsistencyTest(unittest.TestCase):
         self.assertEqual(metadata.version("pyigtl"), expectedVersion)
 
 
-def freeLocalPort() -> int:
-    """Return a port nothing holds at this moment."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 class ClientWatchTest(unittest.TestCase):
     """What a producer tells the operator about the clients on its port.
 
@@ -213,7 +206,7 @@ class ClientWatchTest(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.port = freeLocalPort()
+        self.port = support.freeBasePort()
         self.output = io.StringIO()
         self.clients: list[pyigtl.OpenIGTLinkClient] = []
         self.addCleanup(self.stopClients)
@@ -386,7 +379,7 @@ class PortRefusalTest(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.port = freeLocalPort()
+        self.port = support.freeBasePort()
         self.address = f"127.0.0.1:{self.port}"
         self.servers: list[igtl_transport.ImageStreamServer] = []
 
@@ -610,7 +603,7 @@ class SeparateProcessSharingTest(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.port = freeLocalPort()
+        self.port = support.freeBasePort()
         self.address = f"127.0.0.1:{self.port}"
 
     def startSeparateProducer(self, sharing: bool) -> int:
