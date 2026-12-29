@@ -102,7 +102,7 @@ class DeliveryTests(DistributorTestCase):
                     self.assertEqual(band.headerVersion, 2)
                     self.assertEqual(band.size, (4, 3, 5))
                     metadata = band.metadata
-                    self.assertEqual(metadata["SLIAFlow.ContractVersion"], "1.0")
+                    self.assertEqual(metadata["SLIAFlow.ContractVersion"], "1.1")
                     self.assertEqual(metadata["SLIAFlow.BandNumber"], str(number))
                     self.assertEqual(float(metadata["SLIAFlow.WavelengthNm"]),
                                      support.FIXTURE_WAVELENGTHS[number - 1])

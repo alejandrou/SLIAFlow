@@ -198,6 +198,8 @@ class Work:
     # The provenance the sender declared, passed on unchanged (section 14).
     origin: str = protocol.RECEIVED_ORIGIN
     detail: str | None = None
+    # The distributor's own calibration of the cube, passed on as it says it (SLIA-051).
+    calibration: str | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -438,6 +440,8 @@ class WorkerProcess:
         }
         if work.detail is not None:
             metadata[protocol.SIMULATION_DETAIL_KEY] = work.detail
+        if work.calibration is not None:
+            metadata[protocol.CALIBRATION_DETAIL_KEY] = work.calibration
         values = numpy.ascontiguousarray(pixels, dtype=numpy.uint8)[numpy.newaxis, ...]
         return igtl_transport.buildImageMessage(values, self.RESULT_DEVICE, metadata).pack()
 
@@ -563,7 +567,7 @@ class WorkerProcess:
                              f"({captureId}, {workId}); it is not run (contract section 3).")
             return
         work = Work(cube, captureId, workId, cube.dataOrigin or protocol.RECEIVED_ORIGIN,
-                    cube.simulationDetail)
+                    cube.simulationDetail, cube.calibrationDetail)
         with self._condition:
             seenCapture = self._seenWork.get(workId)
             if seenCapture is not None and seenCapture != captureId:
@@ -635,7 +639,10 @@ class WorkerProcess:
                     f"{workCube.WORK_CUBE_NAME}, capture {work.captureId} received from the "
                     f"distributor and written by the {self.NAME} process. Wavelengths {source}")
             except (workCube.CalibratedCubeError, OSError) as error:
-                self._fail(work, str(error))
+                # A cube still raw says why, when calibration was asked for.
+                raw = not numpy.issubdtype(cube.dtype, numpy.floating)
+                self._fail(work, f"The cube was {work.calibration}." if raw and work.calibration
+                           else str(error))
                 return
             del cube
             self._runAlgorithm(work, calibrated)
@@ -691,9 +698,11 @@ class WorkerProcess:
         images = [self._resultImage(work, pixels, fileName, runId, index, len(outputs))
                   for index, (fileName, pixels) in enumerate(outputs.items(), start=1)]
         self._send(status, *images, outcome=True)
+        # For the window to show, both as one text.
+        detail = "; ".join(text for text in (work.detail, work.calibration) if text) or None
         self._onEvent(WorkerEvent(protocol.STATE_FINISHED, work.captureId, work.workId,
-                                  seconds=result.elapsedSec, origin=work.origin,
-                                  detail=work.detail, outputs=outputs))
+                                  seconds=result.elapsedSec, origin=work.origin, detail=detail,
+                                  outputs=outputs))
 
 
 # ----------------------------------------------------------------------

@@ -6046,7 +6046,8 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
 
     # --- The received cube in the module ------------------------------------
 
-    def _receivedCube(self, values, *, simulated=False, detail=None, captureId=None):
+    def _receivedCube(self, values, *, simulated=False, detail=None, captureId=None,
+                      calibration=None):
         """A complete cube, in the image SLIAFlow assembles into, as the reader hands it over.
 
         `captureId` is the distributor's, as its bands carry it; None is a cube
@@ -6057,7 +6058,7 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         view[...] = values
         return self._receivedCubeModule().AssembledCube(
             image, view, "HsCube", simulated, detail, host="127.0.0.1", port=18946,
-            receivedAt=self.RECEIVED_AT, captureId=captureId)
+            receivedAt=self.RECEIVED_AT, captureId=captureId, calibrationDetail=calibration)
 
     def _deliverReceivedCube(self, widget, cube):
         """Hand a completed cube to the widget the way the Connections timer does."""
@@ -7084,7 +7085,7 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
         return np.random.default_rng(seed).integers(0, 256, (lines, samples, 3), dtype=np.uint8)
 
     def _uc2Outcome(self, captureId, pixels, *, runId, workId=None, origin="received",
-                    detail=None):
+                    detail=None, calibration=None):
         """`origin` and `detail` are the map's; by default those of a received cube."""
         module = self._resultsModule()
         workId = workId or captureId
@@ -7096,6 +7097,8 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             "SLIAFlow.OutputIndex": "1", "SLIAFlow.OutputCount": "1"})
         if detail is not None:
             metadata["SLIAFlow.SimulationDetail"] = detail
+        if calibration is not None:
+            metadata["SLIAFlow.CalibrationDetail"] = calibration
         return module.WorkerOutcome(status, (module.ResultImage("UC2Result", metadata, pixels),))
 
     def _uc2Failure(self, captureId, reason, *, runId=None):
@@ -7320,6 +7323,75 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             self.assertNotIn("Previous map", status)
             self.assertNotIn("no room in the scene", status)
 
+    def test_calibrationDetailIsReadFromTheBands(self) -> None:
+        """SLIA-051: the distributor's calibration detail and the stand-in's capture name."""
+        module = self._receivedCubeModule()
+        assembler = module.CubeAssembler()
+        values = self._floatCubeValues(2)
+        cube = None
+        for offset in range(2):
+            band = self._band(values[offset], offset, bands=2)
+            band.metadata.update({"SLIAFlow.CalibrationDetail": "calibrated here",
+                                  "SLIAFlow.RecordedCapture": "S-N-900-01"})
+            cube = assembler.accept(band, 0.0)
+        self.assertEqual(cube.calibrationDetail, "calibrated here")
+        self.assertEqual(cube.recordedCapture, "S-N-900-01")
+
+    def test_calibrationDetailIsShownAndCheckedOnTheMap(self) -> None:
+        """SLIA-051 criterion 4: Slicer shows it, and refuses a map without the cube's own."""
+        _, widget = self._moduleRepresentationAndWidget()
+        pixels, calibration = self._uc2Pixels(15), "calibrated by the distributor, provisional"
+        for simulated, detail in ((False, None), (True, "placeholder source")):
+            origin = "simulated" if simulated else "received"
+            with self.subTest(origin=origin), self._separatedSettings(widget):
+                cube = self._deliverReceivedCube(widget, self._receivedCube(
+                    self._floatCubeValues(5), simulated=simulated, detail=detail,
+                    captureId=self.UC2_CAPTURE_A, calibration=calibration))
+                self.assertIn(calibration, cube.GetAttribute("SLIAFlow.SimulationDetail"))
+                # The last one says the cube's words, all in its simulation detail.
+                joined = "; ".join(text for text in (detail, calibration) if text)
+                for number, (otherDetail, other) in enumerate((
+                        (detail, None), (detail, "another calibration"), (joined, None)), start=4):
+                    self._deliverUc2Events(widget, self._uc2Outcome(
+                        self.UC2_CAPTURE_A, pixels, runId=str(number) * 32, origin=origin,
+                        detail=otherDetail, calibration=other))
+                    self.assertIsNone(widget.logic.vascularMapNode())
+                    self.assertIn("provenance", widget.ui.vascularStatusLabel.text)
+                self._deliverUc2Events(widget, self._uc2Outcome(
+                    self.UC2_CAPTURE_A, pixels, runId=self.UC2_RUN_1, origin=origin,
+                    detail=detail, calibration=calibration))
+                self._assertUc2MapShown(widget, self.UC2_CAPTURE_A, self.UC2_RUN_1, pixels)
+                self.assertIn(calibration, widget.logic.vascularMapNode().GetAttribute(
+                    "SLIAFlow.SimulationDetail"))
+
+    def test_uc1ImagesDeclareOneCalibration(self) -> None:
+        """SLIA-051 criterion 4: five images of which one says another calibration are refused."""
+        module = self._resultsModule()
+        images = self._uc1Outcome(self.UC2_CAPTURE_A, self._uc1Images(3),
+                                  runId=self.UC2_RUN_1).images
+        for image in images:
+            image.metadata["SLIAFlow.CalibrationDetail"] = "calibrated here"
+        self.assertIsNone(module.uc1BundleRefusal(images))
+        images[4].metadata["SLIAFlow.CalibrationDetail"] = "another calibration"
+        self.assertIn("one provenance", module.uc1BundleRefusal(images))
+
+    def test_uc1CalibrationInTheSimulationDetailIsNotTheSame(self) -> None:
+        """SLIA-051: one image's calibration moved into its simulation detail is refused."""
+        module = self._resultsModule()
+        images = self._uc1Outcome(
+            self.UC2_CAPTURE_A, self._uc1Images(3), runId=self.UC2_RUN_1,
+            provenance=[("simulated", "placeholder source")] * 5).images
+        for image in images:
+            image.metadata["SLIAFlow.CalibrationDetail"] = "calibrated here"
+        self.assertIsNone(module.uc1BundleRefusal(images))
+        del images[2].metadata["SLIAFlow.CalibrationDetail"]
+        images[2].metadata["SLIAFlow.SimulationDetail"] = "placeholder source; calibrated here"
+        refusal = module.uc1BundleRefusal(images)
+        self.assertIsNotNone(refusal)
+        self.assertIn("one provenance", refusal)
+        self.assertIn("(placeholder source), calibration calibrated here", refusal)
+        self.assertIn("(placeholder source; calibrated here)", refusal)
+
     def test_uc2MapWithoutTheCubesProvenanceChangesNothing(self) -> None:
         """The map must declare the origin and simulation detail of the cube on HS Cube."""
         _, widget = self._moduleRepresentationAndWidget()
@@ -7478,7 +7550,7 @@ class SLIAFlowTest(ScriptedLoadableModuleTest):
             (request,) = self._sentStrings(bytes(server.received))
             self.assertEqual(request.deviceName, "CaptureRequest")
             self.assertEqual(request.metadata["SLIAFlow.CaptureId"], self.UC2_CAPTURE_A)
-            self.assertEqual(request.metadata["SLIAFlow.ContractVersion"], "1.0")
+            self.assertEqual(request.metadata["SLIAFlow.ContractVersion"], "1.1")
             requestId = request.metadata["SLIAFlow.RequestId"]
             self.assertTrue(self._receivedCubeModule().isContractId(requestId), requestId)
             # Nothing is frozen, saved or run in Slicer.

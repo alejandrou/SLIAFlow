@@ -409,7 +409,9 @@ The code defaults and the new-file template disagree on the colour gains.
   reference is captured, averaged over 3 frames and saved as a single band.
   Until the app sends calibrated cubes, calibration happens outside the
   stream (§8). SLIAFlow should not build its own white/dark handling for
-  the live link. What the reference files mean is in §9.
+  the live link. What the reference files mean is in §9. Meanwhile the
+  distributor calibrates the raw cube of a recorded capture with that capture's
+  references (`SLIA-051`, `docs/development/calibration.md`, `ADR-0010`).
 - **Data type.** Done: SLIAFlow reads IUMA's float32 cube since `SLIA-033`, and
   the app's `HsCube` messages since `SLIA-036`.
 - **Header dialects.** Readers must handle both the current header keys and
@@ -480,6 +482,15 @@ The project owner relayed the following from IUMA on 2026-09-23.
    from clinical imagery. Using them in this repository is subject to
    `.ai/policies/medical-data-policy.md`. Do not commit them.
 
+**State of the app on 2026-12-28**, branch `refactoring_merge&plotimage` at `1df9755`:
+it has classes for a float32 cube, for white and dark references and for saving float32
+ENVI files, but nothing computes a calibrated cube or uses them yet. The publisher takes
+uint16 only and is off (`enableOpenIGTLink = false`). Its calibrated cube must have the raw
+cube's size (`HasSameLayout`). That version sets both cameras to a central region of
+2400 x 2160 (`configureROI`), not the 4096 x 2160 of the recorded captures. By pixel count
+that is just under the largest cube UC1 was measured to run here (2300 x 2300); it has not
+been run. As float32 with 109 bands it takes 2.26 GB. The delivered cubes are smaller.
+
 ## 9. Reference files and calibration method (2026-12-11) [iuma]
 
 The project owner relayed the following from IUMA on 2026-12-11. The examples
@@ -511,5 +522,11 @@ clipping or the crop and reduction steps, so this is unconfirmed. An
 approximation tried during `SLIA-044` on `S-N-002-04` came close to
 `LCTF_Calibrated_Cube_Single` but did not match it exactly. The steps were a
 2160 × 2160 central crop and 2 × 2 binning. That trial did not test the
-formula above. SLIAFlow does not calibrate (§6), so none of this is needed
-for the current work.
+formula above.
+
+**[inf]** `SLIA-051` (2026-12-28) found a recipe that gives the 16 delivered
+cubes to within 2.4e-7, except in their last line and last sample. It is
+`0.95 * (raw - DR) / (WR - DR_WR)` on a central crop halved in size, with the
+bands averaged in the 1301-sample cubes only
+(`docs/development/calibration.md`). It does not use `DR_DC`, against item 2, so
+IUMA has to confirm it.

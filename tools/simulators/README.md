@@ -88,7 +88,9 @@ cd tools\simulators
   `SLIAFlow.BandNumber`, `SLIAFlow.WavelengthNm` and `SLIAFlow.SenderCaptureId`,
   a new `uuid4().hex` for each cube sent and named in the line that reports the
   cube (`SLIA-047`), so a reader can tell two captures apart even when their
-  bands interleave. Without `--app-header` they
+  bands interleave, and `SLIAFlow.RecordedCapture`, the name of the cube's
+  folder, so that the distributor refuses another capture's references
+  (`SLIA-051`). Without `--app-header` they
   use header version 2, which the app does not, so that the mark reaches the
   wire. pyigtl always packs an image as its own whole sub-volume and refuses to
   unpack any other, so the band is packed by `igtl_transport.ImageSlabMessage`;

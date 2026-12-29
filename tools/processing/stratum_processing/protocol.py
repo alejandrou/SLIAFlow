@@ -1,6 +1,6 @@
 """What the distributor sends and reads, by the processing contract.
 
-The contract is docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md, version 1.0
+The contract is docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md, version 1.1
 (SLIA-046, ADR-0008). The keys the reader already knows are taken from it, so
 that one name is never spelled twice.
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from .shared import receivedCube, results
 
-CONTRACT_VERSION = "1.0"
+CONTRACT_VERSION = "1.1"
 
 # Section 1: the ports. The app's HS cube port is its base port + 2.
 APP_CUBE_PORT = 18946
@@ -58,6 +58,7 @@ BAND_NUMBER_KEY = receivedCube.BAND_NUMBER_KEY
 WAVELENGTH_KEY = receivedCube.WAVELENGTH_KEY
 DATA_ORIGIN_KEY = receivedCube.DATA_ORIGIN_KEY
 SIMULATION_DETAIL_KEY = receivedCube.SIMULATION_DETAIL_KEY
+CALIBRATION_DETAIL_KEY = receivedCube.CALIBRATION_DETAIL_KEY
 CONSUMER_KEY = "SLIAFlow.Consumer"
 REQUEST_ID_KEY = "SLIAFlow.RequestId"
 STATE_KEY = "SLIAFlow.State"
@@ -100,6 +101,8 @@ def bandMetadata(cube, captureId: str, bandIndex: int, workId: str | None) -> di
         metadata[WAVELENGTH_KEY] = wavelength
     if cube.simulationDetail is not None:
         metadata[SIMULATION_DETAIL_KEY] = cube.simulationDetail
+    if cube.calibrationDetail is not None:
+        metadata[CALIBRATION_DETAIL_KEY] = cube.calibrationDetail
     if cube.senderCaptureId is not None:
         metadata[SENDER_CAPTURE_ID_KEY] = cube.senderCaptureId
     if workId is not None:

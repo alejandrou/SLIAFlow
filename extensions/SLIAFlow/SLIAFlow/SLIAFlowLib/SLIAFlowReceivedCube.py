@@ -83,13 +83,19 @@ CONTRACT_VERSION_KEY = "SLIAFlow.ContractVersion"
 CAPTURE_ID_KEY = "SLIAFlow.CaptureId"
 SENDER_CAPTURE_ID_KEY = "SLIAFlow.SenderCaptureId"
 WORK_ID_KEY = "SLIAFlow.WorkId"
+# Contract 1.1 (SLIA-051): the recorded capture the stand-in says a cube is, and
+# what the distributor says of its own calibration of the cube, or of why it did
+# not calibrate it.
+RECORDED_CAPTURE_KEY = "SLIAFlow.RecordedCapture"
+CALIBRATION_DETAIL_KEY = "SLIAFlow.CalibrationDetail"
 # The major version of the contract this reader follows.
 CONTRACT_MAJOR_VERSION = 1
 # A capture, request, work or run ID: `uuid4().hex`.
 _CONTRACT_ID = re.compile(r"[0-9a-f]{32}")
 # Metadata that must be the same on every band of one capture (contract 5 and 14).
 CUBE_METADATA_KEYS = (DATA_ORIGIN_KEY, SIMULATION_DETAIL_KEY, SENDER_CAPTURE_ID_KEY,
-                      CAPTURE_ID_KEY, WORK_ID_KEY, CONTRACT_VERSION_KEY)
+                      CAPTURE_ID_KEY, WORK_ID_KEY, CONTRACT_VERSION_KEY, RECORDED_CAPTURE_KEY,
+                      CALIBRATION_DETAIL_KEY)
 
 # Silence this long ends a cube: longer than the app's pause of up to 5 s at
 # the VIS/NIR crossover (acquisition_app_and_hardware.md 2.2).
@@ -296,6 +302,37 @@ def _splitVersion2(body: memoryview):
             metadata[key] = _decodeText(bytes(region[position:position + valueSize]), encoding)
             position += valueSize
     return body[extendedSize:len(body) - trailer], metadata
+
+
+def captureNamedByRefused(header: MessageHeader, body) -> str | None:
+    """The recorded capture a refused message names, or None for one that names none.
+
+    Raises RefusedMessage when that cannot be told: the content is damaged, or its
+    metadata is not laid out as its sizes say.
+    """
+    body = _checkedBody(header, body)
+    if header.headerVersion == 1:
+        return None
+    unreadable = RefusedMessage(_("a {type} message whose metadata could not be read").format(
+        type=header.messageType or "?"))
+    if header.headerVersion not in _HEADER_VERSIONS:
+        raise unreadable
+    try:
+        extendedSize, indexSize, metadataSize, _messageId = _EXTENDED_HEADER.unpack_from(body)
+        trailer = indexSize + metadataSize
+        if extendedSize + trailer > len(body):
+            raise unreadable
+        if not trailer:
+            return None
+        region = body[len(body) - trailer:]
+        count = struct.unpack_from("> H", region)[0]
+        entries = [_METADATA_ENTRY.unpack_from(region, 2 + index * 8) for index in range(count)]
+        if (indexSize != 2 + count * 8
+                or sum(entry[0] + entry[2] for entry in entries) != metadataSize):
+            raise unreadable
+        return _splitVersion2(body)[1].get(RECORDED_CAPTURE_KEY)
+    except struct.error:
+        raise unreadable from None
 
 
 def _checkedBody(header: MessageHeader, body) -> memoryview:
@@ -518,6 +555,10 @@ class AssembledCube:
     wavelengths: tuple = ()
     # The IMAGE geometry the bands declared (BandMessage.geometry), or None.
     geometry: tuple | None = None
+    # The recorded capture the sender said it is, and the distributor's own
+    # calibration of it (SLIA-051), or None.
+    recordedCapture: str | None = None
+    calibrationDetail: str | None = None
 
     @property
     def bands(self) -> int:
@@ -747,11 +788,14 @@ class CubeAssembler:
         return None
 
     def _complete(self, pending: _PendingCube) -> AssembledCube:
-        origin, detail, senderCaptureId, captureId, workId, _version = pending.metadata
+        (origin, detail, senderCaptureId, captureId, workId, _version, recordedCapture,
+         calibrationDetail) = pending.metadata
         cube = AssembledCube(pending.owner, pending.values, pending.deviceName,
                              origin == SIMULATED_ORIGIN, detail, captureId=captureId,
                              senderCaptureId=senderCaptureId, dataOrigin=origin, workId=workId,
-                             wavelengths=tuple(pending.wavelengths), geometry=pending.form[4])
+                             wavelengths=tuple(pending.wavelengths), geometry=pending.form[4],
+                             recordedCapture=recordedCapture,
+                             calibrationDetail=calibrationDetail)
         bands = pending.form[2]
         self._progress = CubeProgress(bands, bands, True)
         self._pending = None
@@ -795,6 +839,12 @@ class ReaderUpdate:
     completed: AssembledCube | None
     # The cubes dropped since the last poll (DroppedCube), oldest first.
     dropped: list = field(default_factory=list)
+    # A connection can open and close between polls, even before the first poll.
+    connectionLost: bool = False
+    # The recorded captures named by the bands since the last poll, in order, also
+    # those of a cube that was dropped and of a refused message (SLIA-051). None
+    # stands for a refused message whose capture is not known.
+    recordedCaptures: tuple = ()
 
 
 class _ConnectionClosed(Exception):
@@ -820,6 +870,8 @@ class HsCubeReader:
         self._socket: socket.socket | None = None
         self._state = STATE_OFF
         self._stateSince = clock()
+        self._connectionLost = False
+        self._recordedCaptures: dict = {}  # The names, as keys: a set in order.
         self._messages: list = []
         self._completed: AssembledCube | None = None
 
@@ -876,7 +928,10 @@ class HsCubeReader:
             self._assembler.tick(self._clock())
             update = ReaderUpdate(self._state, self._stateSince, self._messages,
                                   self._assembler.progress(), self._completed,
-                                  self._assembler.takeDropped())
+                                  self._assembler.takeDropped(), self._connectionLost,
+                                  tuple(self._recordedCaptures))
+            self._connectionLost = False
+            self._recordedCaptures = {}
             self._messages = []
             self._completed = None
         return update
@@ -884,6 +939,8 @@ class HsCubeReader:
     def _setState(self, state: int) -> None:
         with self._lock:
             if state != self._state:
+                if self._state == STATE_CONNECTED:
+                    self._connectionLost = True
                 self._state = state
                 self._stateSince = self._clock()
 
@@ -985,11 +1042,20 @@ class HsCubeReader:
                 self._refuse(header, str(refusal))
                 # Contract section 5: anything but a STRING here may have been
                 # a band, so the cube being received cannot be trusted.
+                try:
+                    named = captureNamedByRefused(header, body)
+                    tells = named is not None
+                except RefusedMessage:
+                    named, tells = None, True  # It may have named another
                 with self._lock:
                     self._assembler.refuseBand(str(refusal))
+                    if tells:
+                        self._recordedCaptures[named] = None
                 continue
             with self._lock:
                 completed = self._assembler.accept(band, now)
+                if RECORDED_CAPTURE_KEY in band.metadata:
+                    self._recordedCaptures[band.metadata[RECORDED_CAPTURE_KEY]] = None
                 self._messages.append(ReceivedMessage(
                     now, band.deviceName, "IMAGE", (band.samples, band.lines, 1),
                     band.dtype.name, band.bandNumber, band.wavelengthNm, band.simulated))
@@ -1002,6 +1068,9 @@ class HsCubeReader:
                     if self._completed is not None:
                         self._assembler.reportDisplaced(self._completed)
                     self._completed = completed
+                    # Kept here, it would live until the next band: a raw cube the
+                    # distributor has calibrated is 1.9 GB (SLIA-051).
+                    completed = None
 
     def _acceptString(self, header: MessageHeader, body, now: float) -> None:
         """A STRING is status for a person to read: kept with its text, never put in a cube."""

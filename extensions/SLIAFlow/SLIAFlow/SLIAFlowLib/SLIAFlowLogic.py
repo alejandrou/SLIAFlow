@@ -119,6 +119,9 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
     # when it declared none. SIMULATION_DETAIL_ATTRIBUTE adds the reception to
     # it, so a result's own detail cannot be compared with that one.
     DECLARED_DETAIL_ATTRIBUTE = "SLIAFlow.DeclaredSimulationDetail"
+    # SLIA-051: the distributor's calibration detail of the cube, absent when it
+    # sent none. Apart from the one above, so that a result is compared with each.
+    CALIBRATION_DETAIL_ATTRIBUTE = "SLIAFlow.CalibrationDetail"
     RECEIVED_RUN_RELATIVE_PATH = Path("workspace") / "received-cube"
     # Written when no wavelengths are sent: a 109-band cube is taken to be on
     # IUMA's LCTF grid (ADR-0004 context), and nothing else is assumed.
@@ -808,20 +811,21 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
     def _receivedProvenanceRefusal(cls, outcome, cubeNode) -> str | None:
         """Why the images of `outcome` are not of the source of `cubeNode`, or None.
 
-        UC1 and UC2 pass on the cube's origin and simulation detail unchanged
-        (contract section 14). Every image is checked, not only the first: one
-        mislabelled image is enough to show simulated data as received, or the
-        reverse.
+        UC1 and UC2 pass on the cube's origin, simulation detail and calibration
+        detail unchanged (contract section 14), and each is compared on its own.
+        Every image is checked, not only the first: one mislabelled image is
+        enough to show simulated data as received, or the reverse.
         """
-        origin = cubeNode.GetAttribute(DATA_ORIGIN_ATTRIBUTE)
-        detail = cubeNode.GetAttribute(cls.DECLARED_DETAIL_ATTRIBUTE)
+        provenance = tuple(cubeNode.GetAttribute(name) for name in (
+            DATA_ORIGIN_ATTRIBUTE, cls.DECLARED_DETAIL_ATTRIBUTE,
+            cls.CALIBRATION_DETAIL_ATTRIBUTE))
         for image in outcome.images:
-            if (image.dataOrigin, image.simulationDetail or None) != (origin, detail):
+            if image.provenance != provenance:
                 return _("{file} of run {run} does not have the provenance of the cube on HS "
                          "Cube: it says {declared}, the cube {cube}.").format(
                     file=image.outputFile, run=outcome.runId,
-                    declared=provenanceText(image.dataOrigin, image.simulationDetail),
-                    cube=provenanceText(origin, detail))
+                    declared=provenanceText(*image.provenance),
+                    cube=provenanceText(*provenance))
         return None
 
     @classmethod
@@ -1218,11 +1222,16 @@ class SLIAFlowLogic(ScriptedLoadableModuleLogic):
                 detail = f"{cube.simulationDetail or 'simulated'}; {received}"
             else:
                 origin, detail = RECEIVED_ORIGIN, received
+            if cube.calibrationDetail:
+                # What the distributor did to it (SLIA-051), in its own words.
+                detail = f"{detail}; {cube.calibrationDetail}"
             node.SetAttribute(DATA_ORIGIN_ATTRIBUTE, origin)
             node.SetAttribute(RECORDED_CASE_ATTRIBUTE, RECEIVED_CUBE_NAME)
             node.SetAttribute(SIMULATION_DETAIL_ATTRIBUTE, detail)
             if cube.simulationDetail:
                 node.SetAttribute(cls.DECLARED_DETAIL_ATTRIBUTE, cube.simulationDetail)
+            if cube.calibrationDetail:
+                node.SetAttribute(cls.CALIBRATION_DETAIL_ATTRIBUTE, cube.calibrationDetail)
             # The distributor's capture ID names the cube (SLIA-047, contract
             # section 4). From the app directly, the cube is its own reception.
             # A Capture then gives the cube its run's ID; the distributor's

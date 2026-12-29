@@ -267,6 +267,8 @@ class StandInWireTest(unittest.TestCase):
                                  FIXTURE_WAVELENGTHS[offset])
                 self.assertEqual(metadata[contract.METADATA_DATA_ORIGIN_KEY], "simulated")
                 self.assertIn("stand-in", metadata[contract.METADATA_SIMULATION_DETAIL_KEY])
+                # The capture is its folder's name (SLIA-051).
+                self.assertEqual(metadata["SLIAFlow.RecordedCapture"], self.header.parent.name)
 
     def test_liveViewAndStereoAreRgbFrames(self):
         for offset, width in ((0, FIXTURE_SAMPLES), (1, 2 * FIXTURE_SAMPLES)):

@@ -188,6 +188,7 @@ class StratumAppTest(test_windows.AppMixin, test_uc1.Uc1TestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.report = []
         self.other = test_uc2.Uc2TestCase()
         self.other.setUp()
         self.addCleanup(self.other.doCleanups)
@@ -201,7 +202,6 @@ class StratumAppTest(test_windows.AppMixin, test_uc1.Uc1TestCase):
 
     def startStratum(self, **uc2Settings) -> stratum_app.StratumApp:
         self.application = test_windows.qtApplication(self)
-        self.report = []
         options = dict(distributorPort=self.other.sender.port, resultPort=0,
                        buildRoot=self.other.buildRoot, workRoot=self.other.workRoot)
         options.update(uc2Settings)
@@ -233,7 +233,7 @@ class StratumAppTest(test_windows.AppMixin, test_uc1.Uc1TestCase):
     def test_theThreePanelsWorkTogetherAndSlicerStillGetsAll(self) -> None:
         slicerLive = support.Consumer(self.relay.links[0].port)
         self.addCleanup(slicerLive.close)
-        self.pump(lambda: self.relay.links[0].connected, "Slicer's live view")
+        self.waitUntil(lambda: self.relay.links[0].connected, "Slicer's live view")
         app = self.startStratum()
         slicer1 = self.connect(app.runs[0].process)
         slicer2 = self.other.connect(app.runs[1].process)
@@ -474,6 +474,9 @@ class StartSessionTest(test_uc1.Uc1TestCase):
         text = self.finish(session)
         self.assertIn("The last window was closed", text)
         self.assertEqual(text.count("Started the distributor"), 1)
+        # The recorded captures are given without being asked for (SLIA-051), where there are any.
+        self.assertEqual("[distributor] A raw cube that is a recorded capture in" in text,
+                         (support.REPOSITORY_ROOT / "input").is_dir(), text)
         # Nothing is sent but what the app sends.
         self.assertNotIn("Started the stand-in", text)
         self.assertNotIn("WARNING", text)
