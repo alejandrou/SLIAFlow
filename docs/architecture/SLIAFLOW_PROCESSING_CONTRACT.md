@@ -1,6 +1,8 @@
 # SLIAFlow processing contract
 
-**Version 1.0.** Written in `SLIA-046` with `ADR-0008`, and accepted with it
+**Version 1.1.** 1.1 adds two optional fields, `SLIAFlow.RecordedCapture` and
+`SLIAFlow.CalibrationDetail` (`SLIA-051`); a reader of 1.0 may ignore them.
+Version 1.0 was written in `SLIA-046` with `ADR-0008`, and accepted with it
 by the project owner on 2026-12-21. Nothing implements this contract yet
 (`SLIA-047` to `SLIA-049`). A change to the
 meaning, required fields or delivery guarantees raises the major version.
@@ -105,6 +107,8 @@ for IUMA's. Values are text. A receiver ignores keys it does not know.
 | `SLIAFlow.WavelengthNm` | Decimal number | Cube bands, when the sender declared it |
 | `SLIAFlow.DataOrigin` | `simulated` or `received` | Every image |
 | `SLIAFlow.SimulationDetail` | Free text, as the sender declared it | Every image, when declared |
+| `SLIAFlow.RecordedCapture` | The recorded capture the cube is, for example `S-N-005-01` | Bands on 18946, from the stand-in without `--app-header` |
+| `SLIAFlow.CalibrationDetail` | How the distributor calibrated the cube, or why it did not | Cube bands and result images, when calibration was asked for |
 | `SLIAFlow.OutputFile` | File name the algorithm wrote, for example `svm.bmp` | Result images |
 | `SLIAFlow.OutputIndex` | 1 to `OutputCount` | Result images |
 | `SLIAFlow.OutputCount` | Number of images in the result | Result images |
@@ -143,8 +147,17 @@ in order, 1 to N.
   If wavelengths are declared, validate the full grid for the worker;
   incomplete metadata does not qualify for the fallback.
   Raw uint16 stays viewable in Slicer and is refused for processing until
-  suitable calibrated input is available. If `SLIA-051` adds calibration,
-  record its provenance separately from the sender's simulation provenance.
+  suitable calibrated input is available.
+- **Calibration** (`SLIA-051`, `ADR-0010`). Given one capture's references, or a
+  folder of recorded captures among which the cube is found by its values, as the
+  start commands do, the distributor sends a raw cube calibrated: float32,
+  the crop at half the size, the references' wavelengths, twice the pixel spacing
+  about the same centre. `SLIAFlow.CalibrationDetail` says so on every band, apart
+  from the sender's origin and simulation detail. A raw cube it did not calibrate
+  goes on unchanged, with the reason in that field; so does one that declares
+  wavelengths on some bands only, which the references' never complete. A float32 cube is never
+  changed and gets no such field. The field is the distributor's alone: one that came from the
+  sender is never passed on.
 
 ## 4. Capture ID
 
@@ -206,7 +219,8 @@ run's input grid under the existing output checks.
   sends anything, and sends the five images together or none of them.
   `CalibratedImage_BIP.bmp` is never sent.
 - Metadata on every image: `SLIAFlow.CaptureId` and `SLIAFlow.DataOrigin`
-  copied from the cube, `SLIAFlow.SimulationDetail` when the cube had one,
+  copied from the cube, `SLIAFlow.SimulationDetail` and
+  `SLIAFlow.CalibrationDetail` when the cube had one,
   `SLIAFlow.WorkId`, `SLIAFlow.RunId`, `SLIAFlow.OutputFile`, `SLIAFlow.OutputIndex` and
   `SLIAFlow.OutputCount`.
 - The pixels are the decoded file, bottom-up rows reversed and BGR turned to
@@ -330,7 +344,10 @@ last result:
 - `received` when the sender declared nothing, as the app and the stand-in's
   `--app-header` mode do. This means provenance was unavailable on arrival.
 
-The origin and simulation detail must agree across all bands of a capture.
+The origin, simulation detail and calibration detail must agree across all bands
+of a capture and on every image of its results. Slicer refuses a result whose own
+are not those of the cube on HS Cube. Each field is compared on its own: a
+calibration detail inside the simulation detail does not count as one.
 
 No process after 18946 changes either value, and none decides it from which
 sender it thinks is connected (`ADR-0008` decision 7).

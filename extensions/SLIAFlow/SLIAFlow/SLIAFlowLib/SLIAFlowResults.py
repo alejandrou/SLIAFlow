@@ -34,6 +34,7 @@ import numpy as np
 from .SLIAFlowReceivedCube import (
     _HEADER,
     _IMAGE_HEADER,
+    CALIBRATION_DETAIL_KEY,
     CAPTURE_ID_KEY,
     DATA_ORIGIN_KEY,
     HEADER_SIZE,
@@ -62,7 +63,7 @@ except ImportError:  # Outside Slicer, messages stay in English.
         return text
 
 # The contract this side follows (docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md).
-CONTRACT_VERSION = "1.0"
+CONTRACT_VERSION = "1.1"
 
 # Section 1: the processes' ports, and section 8: their device names.
 UC1_PORT = 18954
@@ -181,6 +182,12 @@ class ResultImage:
     @property
     def simulationDetail(self) -> str | None:
         return self.metadata.get(SIMULATION_DETAIL_KEY)
+
+    @property
+    def provenance(self) -> tuple:
+        """(origin, simulation detail, calibration detail), each its own; None for one absent."""
+        return (self.dataOrigin, self.simulationDetail or None,
+                self.metadata.get(CALIBRATION_DETAIL_KEY) or None)
 
 
 def _idRefusal(metadata: dict, key: str, required: bool) -> str | None:
@@ -352,16 +359,17 @@ class WorkerOutcome:
         return self.status.reason
 
 
-def provenanceText(origin: str | None, detail: str | None) -> str:
-    """An origin and its simulation detail, as a refusal quotes them."""
-    return f"{origin} ({detail})" if detail else str(origin)
+def provenanceText(origin: str | None, detail: str | None, calibration: str | None) -> str:
+    """An origin, its simulation detail and the calibration, told apart, as a refusal quotes them."""
+    text = f"{origin} ({detail})" if detail else str(origin)
+    return f"{text}, calibration {calibration}" if calibration else text
 
 
 def uc1BundleRefusal(images) -> str | None:
     """UC1's result is its five images, in the contract's order (section 6, ADR-0003 decision 5).
 
-    They are of one run on one cube, so they declare one origin and one
-    simulation detail.
+    They are of one run on one cube, so they declare one origin, one simulation
+    detail and one calibration.
     """
     files = tuple(image.outputFile for image in images)
     if files != tuple(UC1_OUTPUT_FILES):
@@ -369,13 +377,13 @@ def uc1BundleRefusal(images) -> str | None:
             expected=", ".join(UC1_OUTPUT_FILES), files=", ".join(files) or _("no image"))
     first = images[0]
     for image in images[1:]:
-        if (image.dataOrigin, image.simulationDetail) != (first.dataOrigin, first.simulationDetail):
+        if image.provenance != first.provenance:
             return _("its images do not declare one provenance: {firstFile} {first}, "
                      "{file} {other}").format(
                 firstFile=first.outputFile,
-                first=provenanceText(first.dataOrigin, first.simulationDetail),
+                first=provenanceText(*first.provenance),
                 file=image.outputFile,
-                other=provenanceText(image.dataOrigin, image.simulationDetail))
+                other=provenanceText(*image.provenance))
     return None
 
 

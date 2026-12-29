@@ -150,11 +150,13 @@ class Uc1TestCase(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
-    def sendCube(self, values, captureId=None, workId=None, origin="simulated", wavelengths=()):
+    def sendCube(self, values, captureId=None, workId=None, origin="simulated", wavelengths=(),
+                 calibrationDetail=None):
         captureId = captureId or uuid.uuid4().hex
         workId = workId or captureId
         cube = SimpleNamespace(dataOrigin=origin, wavelengths=wavelengths,
-                               simulationDetail="placeholder test fixture", senderCaptureId=None)
+                               simulationDetail="placeholder test fixture", senderCaptureId=None,
+                               calibrationDetail=calibrationDetail)
         self.sender.send(*(support.packedBand(values, band + 1, metadata=protocol.bandMetadata(
             cube, captureId, band, workId)) for band in range(values.shape[0])))
         return captureId, workId

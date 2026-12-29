@@ -10,7 +10,7 @@ which the UC2 process uses (SLIA-048), and UC1's run and band mapping
 so the package is registered without running it, as
 `scripts/development/check-captures.py` does, and only modules that need
 nothing from Slicer are imported from it. `tools/simulators` is put on the path
-for `stratum_sim`.
+for `stratum_sim`, whose reader of ENVI headers the calibration uses (SLIA-051).
 
 Both are found by their place in the repository: moving either breaks this
 module, and every processing test fails on its import.
@@ -40,6 +40,7 @@ from SLIAFlowLib import SLIAFlowUc1Run as uc1Run  # noqa: E402
 from SLIAFlowLib import SLIAFlowUc2Run as uc2Run  # noqa: E402
 from SLIAFlowLib import SLIAFlowWorkCube as workCube  # noqa: E402
 from stratum_sim import contract, igtl_transport  # noqa: E402
+from stratum_sim import iuma_app_standin as standIn  # noqa: E402
 
-__all__ = ["REPOSITORY_ROOT", "contract", "igtl_transport", "receivedCube", "results", "uc1Input",
-           "uc1Run", "uc2Run", "workCube"]
+__all__ = ["REPOSITORY_ROOT", "contract", "igtl_transport", "receivedCube", "results", "standIn",
+           "uc1Input", "uc1Run", "uc2Run", "workCube"]

@@ -45,6 +45,9 @@ METADATA_WAVELENGTH_KEY = "SLIAFlow.WavelengthNm"
 # next (docs/architecture/SLIAFLOW_PROCESSING_CONTRACT.md sections 3 and 5,
 # SLIA-047). IUMA's app sends none; whether IUMA is asked for one is pending.
 METADATA_SENDER_CAPTURE_ID_KEY = "SLIAFlow.SenderCaptureId"
+# The recorded capture a cube is, by its folder's name: the distributor refuses
+# another capture's references for it (SLIA-051). IUMA's app sends none.
+METADATA_RECORDED_CAPTURE_KEY = "SLIAFlow.RecordedCapture"
 
 # Reserved for producers that do not exist yet. Nothing in this package binds
 # them: a panel that is black because nothing listens has to be black for that
@@ -77,7 +80,7 @@ def liveViewMetadata(
 
 def hsCubeBandMetadata(
     simulationDetail: str, bandNumber: int, wavelengthNm: float,
-    senderCaptureId: str | None = None,
+    senderCaptureId: str | None = None, recordedCapture: str | None = None,
 ) -> dict[str, str]:
     """Provenance of one band on the HsCube stream, with the band and the capture it is."""
     metadata = liveViewMetadata(simulationDetail, deviceName=HS_CUBE_DEVICE_NAME)
@@ -85,4 +88,6 @@ def hsCubeBandMetadata(
     metadata[METADATA_WAVELENGTH_KEY] = f"{wavelengthNm:g}"
     if senderCaptureId is not None:
         metadata[METADATA_SENDER_CAPTURE_ID_KEY] = senderCaptureId
+    if recordedCapture is not None:
+        metadata[METADATA_RECORDED_CAPTURE_KEY] = recordedCapture
     return metadata

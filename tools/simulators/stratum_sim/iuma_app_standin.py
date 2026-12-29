@@ -90,8 +90,20 @@ class StandInCube:
         return self.bands.shape[0]
 
 
-def readCube(headerPath) -> StandInCube:
-    """Read an ENVI float32 or uint16 BSQ little-endian cube with one wavelength per band.
+@dataclass(frozen=True)
+class CubeHeader:
+    """An ENVI header whose data file is there with the size it declares."""
+
+    headerPath: Path
+    dataPath: Path
+    dtype: numpy.dtype
+    # (bands, lines, samples)
+    shape: tuple
+    wavelengths: tuple
+
+
+def readHeader(headerPath) -> CubeHeader:
+    """Read the ENVI header of a float32 or uint16 BSQ little-endian cube, one wavelength per band.
 
     A deliberately small reader: the stand-in runs outside Slicer, so it cannot
     use SLIAFlow's own, and it needs only the formats of IUMA's calibrated and
@@ -135,11 +147,18 @@ def readCube(headerPath) -> StandInCube:
     if dataPath.stat().st_size != expectedBytes:
         raise CubeError(f"{dataPath.name} is {dataPath.stat().st_size} bytes but "
                         f"{headerPath.name} describes {expectedBytes}.")
+    return CubeHeader(headerPath, dataPath, dtype, (bandCount, lines, samples), wavelengths)
+
+
+def readCube(headerPath) -> StandInCube:
+    """Read a cube `readHeader` accepts, whole."""
+    header = readHeader(headerPath)
     # Read whole rather than mapped: a mapped file cannot be deleted on Windows
     # while the mapping lives, and a calibrated capture is over half a gigabyte.
-    bands = numpy.fromfile(dataPath, dtype=dtype).reshape(bandCount, lines, samples)
+    bands = numpy.fromfile(header.dataPath, dtype=header.dtype).reshape(header.shape)
     bands.flags.writeable = False
-    return StandInCube(headerPath.parent.name, headerPath.resolve(), bands, wavelengths)
+    return StandInCube(header.headerPath.parent.name, header.headerPath.resolve(), bands,
+                       header.wavelengths)
 
 
 def parseBandList(text: str) -> set[int]:
@@ -349,7 +368,8 @@ class StandIn:
                     form = {"metadata": {}, "headerVersion": 1, "timestamp": 0.0}
                 else:
                     form = {"metadata": contract.hsCubeBandMetadata(
-                        self._detail, bandNumber, cube.wavelengths[index], senderCaptureId)}
+                        self._detail, bandNumber, cube.wavelengths[index], senderCaptureId,
+                        recordedCapture=cube.name)}
                 writtenBefore = server.writtenMessageCount
                 if not (server.sendImageSlab(
                             numpy.ascontiguousarray(cube.bands[index]),

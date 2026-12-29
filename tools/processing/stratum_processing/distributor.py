@@ -4,7 +4,9 @@ It reads the app's port 18946 with SLIAFlow's own reader, accepts a cube only
 when its bands arrived as one capture (contract section 5), gives it a new
 capture ID, and sends it whole to Slicer (18951), UC1 (18952) and UC2 (18953),
 each on a port of its own. It sends nothing to the app, and it changes neither
-the pixels nor the origin the sender declared. It does not calibrate.
+the pixels nor the origin the sender declared, with one exception, off unless
+asked for: it calibrates a raw cube and says so (SLIA-051, ADR-0010), with the
+references it was given, or with those of the recorded capture the cube is.
 
 Run it from tools/processing:
 
@@ -23,11 +25,12 @@ import threading
 import time
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy
 
-from . import protocol
+from . import calibration, protocol
 from .links import (
     DEFAULT_SEND_PROGRESS_TIMEOUT_SEC,
     ConsumerLink,
@@ -66,6 +69,10 @@ class DistributorSettings:
     byteBudget: int = DEFAULT_BYTE_BUDGET
     maxCubes: int = MAX_CUBES
     sendProgressTimeoutSec: float = DEFAULT_SEND_PROGRESS_TIMEOUT_SEC
+    # The references to calibrate raw cubes with, or None to pass them on raw.
+    references: calibration.References | None = None
+    # Or the recorded captures to recognise raw cubes among. Not both.
+    captures: calibration.RecordedCaptures | None = None
 
 
 class CubeBuffer:
@@ -82,6 +89,13 @@ class CubeBuffer:
 
 def _megabytes(count: int) -> str:
     return f"{count / 1024**2:.0f} MB"
+
+
+def _halvedGeometry(geometry: tuple | None) -> tuple | None:
+    """The geometry of the central crop at half the size: twice the pixel spacing, one centre."""
+    if geometry is None:
+        return None
+    return (geometry[0], *(2 * value for value in geometry[1:7]), *geometry[7:])
 
 
 def describeCube(cube) -> str:
@@ -125,6 +139,10 @@ class Distributor:
         self._latestOffer: Delivery | None = None
         self._appState = receivedCube.STATE_OFF
         self._receiving = False
+        # Why the references named at the start no longer apply (SLIA-051).
+        self._declarationEnded: str | None = None
+        # The raw cube being calibrated: it is not one that can be released.
+        self._calibrating: int | None = None
         self._stopRequested = threading.Event()
         self._thread: threading.Thread | None = None
         self.peakHeldCubes = 0
@@ -208,7 +226,7 @@ class Distributor:
             with self._lock:
                 latest = None if self._latest is None else self._latest.sequence
                 candidates = [buffer.sequence for buffer in self.heldCubes()
-                              if buffer.sequence != latest]
+                              if buffer.sequence not in (latest, self._calibrating)]
                 if not candidates:
                     held = self.heldCubes()
                     return (f"it needs {_megabytes(needed)} and the distributor holds "
@@ -350,6 +368,7 @@ class Distributor:
     def _run(self) -> None:
         while not self._stopRequested.wait(POLL_SEC):
             update = self._reader.poll()
+            self._followDeclaration(update)
             if update.state != self._appState:
                 self._appState = update.state
                 address = f"{self.settings.appHost}:{self.settings.appPort}"
@@ -379,7 +398,85 @@ class Distributor:
                 self._distribute(update.completed)
             del update
 
+    # --- Calibration (SLIA-051) ------------------------------------------
+
+    def _endDeclaration(self, reason: str) -> None:
+        if self._declarationEnded is None:
+            self._declarationEnded = reason
+            self._report(f"The references of {self.settings.references.captureName} are used no "
+                         f"more: {reason}. Cubes are passed on as they come until the "
+                         "distributor is started again with references.")
+
+    def _followDeclaration(self, update) -> None:
+        """The references were named for one connection and one capture.
+
+        Another connection may be another session. What the sender named is read
+        from all it sent, as the cube that named another capture may be dropped.
+        """
+        references = self.settings.references
+        if references is None:
+            return
+        for name in update.recordedCaptures:
+            if name is None:
+                self._endDeclaration("a message among the bands was refused, and which capture it "
+                                     "was of is not known")
+            elif name != references.captureName:
+                self._endDeclaration(f"the sender named capture {name}")
+        if update.connectionLost:
+            self._endDeclaration("the connection to the app was lost, and what sends now may be "
+                                 "another capture or session")
+
+    def _referencesFor(self, cube) -> tuple:
+        """(the references for a raw cube, how they match it), or (None, why there are none)."""
+        references, captures = self.settings.references, self.settings.captures
+        if captures is None:
+            if self._declarationEnded is not None:
+                return None, self._declarationEnded
+            return references, (calibration.MATCH_DECLARED if cube.recordedCapture is None
+                                else calibration.MATCH_NAMED)
+        self._report("Looking for the raw cube among the recorded captures in "
+                     f"{captures.folder}.")
+        try:
+            return captures.referencesFor(cube.values, cube.recordedCapture)
+        except (calibration.CalibrationError, OSError, MemoryError) as error:
+            return None, str(error) or "there was no memory for its references"
+
+    def _calibrated(self, cube):
+        """The cube calibrated, or as it came with the reason why not."""
+        if cube.dtype != calibration.RAW_DTYPE:
+            return cube
+        references, match = self._referencesFor(cube)
+        reason = match if references is None else references.refusal(
+            (cube.bands, cube.lines, cube.samples), cube.wavelengths)
+        if reason is None:
+            self._calibrating = cube.owner.sequence
+            try:
+                buffer, values = self._allocate(*references.outputShape, numpy.float32)
+                started = time.monotonic()
+                references.calibrate(cube.values, values)
+            except (receivedCube.CubeRefused, MemoryError) as error:
+                reason = f"there was no memory for the calibrated cube ({error})"
+            finally:
+                self._calibrating = None
+        if reason is not None:
+            detail = f"not calibrated by the distributor: {reason}"
+            self._report(f"The cube is {detail}.")
+            return replace(cube, calibrationDetail=detail)
+        detail = references.detail(match)
+        self._report(f"The raw cube was {detail}. It took {time.monotonic() - started:.2f} s; "
+                     f"{references.whiteNotAboveDark} values have a white not above its dark.")
+        return replace(cube, owner=buffer, values=values, calibrationDetail=detail,
+                       wavelengths=tuple(f"{value:g}" for value in references.wavelengths),
+                       geometry=_halvedGeometry(cube.geometry))
+
     def _distribute(self, cube) -> None:
+        if cube.calibrationDetail is not None:
+            # Workers copy it to their results and Slicer compares the two: it has to be ours.
+            self._report(f"The sender's {protocol.CALIBRATION_DETAIL_KEY} is not passed on: only "
+                         "the distributor says how it calibrated a cube.")
+            cube = replace(cube, calibrationDetail=None)
+        if self.settings.references is not None or self.settings.captures is not None:
+            cube = self._calibrated(cube)
         distributed = DistributedCube(cube, uuid.uuid4().hex, cube.owner.sequence)
         automatic = Delivery(distributed, distributed.captureId, "live")
         origin = cube.dataOrigin or protocol.RECEIVED_ORIGIN
@@ -474,7 +571,34 @@ def _parseArguments(argv):
                              "(default: %(default)g)")
     parser.add_argument("--duration", type=float, default=None,
                         help="stop after this many seconds (default: until Ctrl+C)")
-    return parser.parse_args(argv)
+    group = parser.add_argument_group(
+        "calibration", "Off unless asked for: --captures for recorded captures, or the other four "
+        "together, as a raw cube does not say whose references or which variant apply "
+        "(docs/development/calibration.md).")
+    group.add_argument("--captures", type=Path, default=None,
+                       help="folder with recorded captures, only read: a raw cube equal to one's "
+                            "raw_data is calibrated with that capture's own references")
+    group.add_argument("--references", type=Path, default=None,
+                       help="folder with WR, DR and DR_WR, only read")
+    group.add_argument("--references-of", default=None,
+                       help="the capture or acquisition session the references belong to")
+    group.add_argument("--crop-samples", type=int, default=None,
+                       help="samples of the calibrated cube: half the crop's width, 1080 or 1301 "
+                            "in IUMA's captures")
+    group.add_argument("--band-averaging", choices=("on", "off"), default=None,
+                       help="mean of bands b-5 to b+4: on in IUMA's 1301-sample cubes, off in "
+                            "the 1080-sample ones")
+    arguments = parser.parse_args(argv)
+    asked = {"--references": arguments.references, "--references-of": arguments.references_of,
+             "--crop-samples": arguments.crop_samples, "--band-averaging": arguments.band_averaging}
+    missing = [name for name, value in asked.items() if value in (None, "")]
+    if missing and len(missing) < len(asked):
+        parser.error(f"calibration needs {', '.join(missing)} too; there is no default")
+    if arguments.captures is not None and not missing:
+        parser.error("--captures finds the references by itself: leave the other four out")
+    if arguments.captures is not None and not arguments.captures.is_dir():
+        parser.error(f"--captures: {arguments.captures} is not a folder")
+    return arguments
 
 
 def main(argv=None) -> int:
@@ -487,6 +611,23 @@ def main(argv=None) -> int:
         uc2Port=arguments.uc2_port, byteBudget=int(arguments.byte_budget_mb * 1024**2),
         sendProgressTimeoutSec=arguments.send_timeout)
     print("Prototype software, not clinically validated.")
+    if arguments.references is not None:
+        started = time.monotonic()
+        try:
+            settings.references = references = calibration.References(
+                arguments.references, arguments.references_of, arguments.crop_samples,
+                arguments.band_averaging == "on")
+        except (calibration.CalibrationError, OSError) as refusal:
+            print(f"ERROR: {refusal}")
+            return 1
+        print(f"Raw cubes are calibrated with the references of {references.captureName} in "
+              f"{references.folder}, read in {time.monotonic() - started:.1f} s, "
+              f"{_megabytes(references.nbytes)} kept. Provisional: IUMA has not confirmed the "
+              "recipe.")
+    if arguments.captures is not None:
+        settings.captures = calibration.RecordedCaptures(arguments.captures)
+        print(f"A raw cube that is a recorded capture in {arguments.captures} is calibrated with "
+              "that capture's references. Provisional: IUMA has not confirmed the recipe.")
     distributor = Distributor(settings, report=print)
     try:
         distributor.start()

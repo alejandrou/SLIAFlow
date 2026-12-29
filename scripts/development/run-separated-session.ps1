@@ -11,6 +11,22 @@ param(
     # The recorded cube the stand-in sends (default: the stand-in's own, S-N-002-04).
     [string]$Cube = "",
 
+    # A recorded capture's folder, with raw_data, WR, DR and DR_WR (SLIA-051): the
+    # stand-in sends its raw cube, and the distributor calibrates it with that same
+    # capture's references. The calibration is provisional, not confirmed by IUMA.
+    # The raw cube does not say which variant applies, so both settings are needed:
+    # 1301 and on for IUMA's 1301-sample captures; 1080 and off for S-N-002-04 and
+    # S-N-003-01. The cube, the ports and the calibration cannot then be set in
+    # -StandInArguments or -DistributorArguments too.
+    # None of this is needed with -Start, which gives the distributor the captures in
+    # input: a raw cube that is one of them, from the app or from -Cube, is recognised
+    # by its values and calibrated with that capture's own references and variant.
+    [string]$RawCapture = "",
+    [ValidateRange(0, 65535)]
+    [int]$CropSamples = 0,
+    [ValidateSet("", "on", "off")]
+    [string]$BandAveraging = "",
+
     # Where the app, or the stand-in, serves its HS cube port.
     [string]$AppHost = "127.0.0.1",
     [ValidateRange(1, 65535)]
@@ -121,6 +137,70 @@ if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
 if ($AppPort -lt 2) {
     Write-Host "ERROR: The app's HS cube port is its base port + 2; $AppPort has no base port." -ForegroundColor Red
     exit 1
+}
+
+# The first of $Controlled that $Arguments names, or $null. argparse takes the last
+# of two, "--name=value" as well as "--name", and any clear abbreviation of a name.
+function Find-ControlledOption {
+    param([string[]]$Arguments, [string[]]$Controlled)
+
+    foreach ($argument in $Arguments) {
+        $name = "$argument".Split("=")[0]
+        if ($name.StartsWith("--")) {
+            foreach ($option in $Controlled) {
+                if ($option.StartsWith($name, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return $option
+                }
+            }
+        }
+    }
+    return $null
+}
+
+if ($RawCapture) {
+    if ($Cube -or $RealApp) {
+        Write-Host "ERROR: -RawCapture names the cube the stand-in sends: leave out -Cube and -RealApp." -ForegroundColor Red
+        exit 1
+    }
+    if ($CropSamples -eq 0 -or -not $BandAveraging) {
+        Write-Host "ERROR: -RawCapture needs -CropSamples and -BandAveraging too: the raw cube does not say which variant applies." -ForegroundColor Red
+        exit 1
+    }
+    # With "--app-header" the cube does not say which capture it is, so nothing
+    # after this point would notice another cube, or another sender's.
+    if ($AppHost -ne "127.0.0.1") {
+        Write-Host "ERROR: -RawCapture is sent by this session's own stand-in: leave out -AppHost." -ForegroundColor Red
+        exit 1
+    }
+    $passedOn = @(
+        @("-StandInArguments", (Find-ControlledOption $StandInArguments @("--cube", "--base-port"))),
+        @("-DistributorArguments", (Find-ControlledOption $DistributorArguments @("--app-host", "--app-port",
+            "--references", "--references-of", "--crop-samples", "--band-averaging", "--captures")))
+    )
+    foreach ($pair in $passedOn) {
+        if ($pair[1]) {
+            Write-Host "ERROR: -RawCapture sets $($pair[1]) itself: leave it out of $($pair[0]). For another port, use -AppPort." -ForegroundColor Red
+            exit 1
+        }
+    }
+    # Relative to PowerShell's current location, as -Cube is.
+    $capturePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawCapture).TrimEnd("\", "/")
+    $Cube = Join-Path $capturePath "raw_data.hdr"
+    $DistributorArguments += @("--references", $capturePath, "--references-of", (Split-Path -Leaf $capturePath),
+        "--crop-samples", "$CropSamples", "--band-averaging", $BandAveraging)
+}
+elseif ($CropSamples -ne 0 -or $BandAveraging) {
+    Write-Host "ERROR: -CropSamples and -BandAveraging go with -RawCapture." -ForegroundColor Red
+    exit 1
+}
+
+if ($Start -and -not $RawCapture) {
+    $capturesPath = Join-Path $repositoryRoot "input"
+    $named = Find-ControlledOption $DistributorArguments @("--captures", "--references", "--references-of",
+        "--crop-samples", "--band-averaging")
+    if (-not $named -and (Test-Path -LiteralPath $capturesPath -PathType Container)) {
+        $DistributorArguments += @("--captures", $capturesPath)
+    }
 }
 
 # The processes this session started, by ID, with the .venv launcher's
@@ -515,7 +595,23 @@ try {
             $standInCommand += @("--cube", $cubePath)
         }
         $standInCommand += $StandInArguments
-        $sessions.Add((Start-SessionProcess -Label "stand-in" -Folder "tools\simulators" -Arguments $standInCommand))
+        $sender = Start-SessionProcess -Label "stand-in" -Folder "tools\simulators" -Arguments $standInCommand
+        $sessions.Add($sender)
+        if ($RawCapture) {
+            # With --app-header a listener left by another session looks identical.
+            # Wait for our own sender to bind all three ports before connecting.
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while (-not $sender.Ready -and [DateTime]::UtcNow -lt $deadline) {
+                if (-not (Show-Lines -Session $sender) -or $sender.Process.HasExited) {
+                    break
+                }
+                Start-Sleep -Milliseconds 50
+            }
+            if (-not $sender.Ready -or $sender.Process.HasExited) {
+                Write-Host "ERROR: The stand-in did not start on port $AppPort. The distributor was not started." -ForegroundColor Red
+                exit 1
+            }
+        }
     }
     else {
         Write-Host "[session] No stand-in: waiting for IUMA's app to serve its HS cube port on ${AppHost}:$AppPort. In the app: Load HS Cube, then Send Capture."

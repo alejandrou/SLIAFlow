@@ -586,7 +586,7 @@ class Uc1AppTest(AppMixin, test_uc1.Uc1TestCase):
         def bands(values, *numbers, **options):
             captureId = uuid.uuid4().hex
             cube = SimpleNamespace(dataOrigin="simulated", wavelengths=(), simulationDetail=None,
-                                   senderCaptureId=None)
+                                   senderCaptureId=None, calibrationDetail=None)
             return [support.packedBand(values, number, metadata=protocol.bandMetadata(
                 cube, captureId, number - 1, captureId), **options) for number in numbers]
 

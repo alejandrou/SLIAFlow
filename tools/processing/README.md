@@ -7,6 +7,7 @@ clinically validated.
 | File | What it is |
 | --- | --- |
 | `stratum_processing/distributor.py` | The HS cube distributor (`SLIA-047`) |
+| `stratum_processing/calibration.py` | The calibration of a raw cube, off unless asked for (`SLIA-051`) |
 | `stratum_processing/uc1.py` | The UC1 process (`SLIA-049`) |
 | `stratum_processing/uc2.py` | The UC2 process (`SLIA-048`) |
 | `stratum_processing/uc1_app.py`, `uc2_app.py` | The UC1 and UC2 apps: those two processes, each with its window (`SLIA-057`) |
@@ -14,7 +15,7 @@ clinically validated.
 | `stratum_processing/worker.py` | What the UC1 and UC2 processes share: work root, queue, statuses, replay, stop, command line |
 | `stratum_processing/child_process.py` | Runs one program with a timeout, for the UC1 and UC2 processes |
 | `stratum_processing/links.py` | One consumer port: its own socket server, one client at a time |
-| `stratum_processing/protocol.py` | Ports, device names, keys and states of the processing contract, version 1.0 |
+| `stratum_processing/protocol.py` | Ports, device names, keys and states of the processing contract, version 1.1 |
 | `stratum_processing/shared.py` | Loads SLIAFlow's non-Slicer modules and the simulators' transport in place |
 | `measure_distributor.py` | The full-size measurement of `SLIA-047` requirement 5 |
 | `check_uc1_process.py` | The end-to-end check of `SLIA-049` with the real UC1 build |
@@ -48,7 +49,10 @@ new capture ID (`uuid4().hex`), and it sends the cube whole to:
 | 18953 | UC2 |
 
 It sends nothing to the app. It changes neither the pixels nor the origin the
-sender declared, and it does not calibrate.
+sender declared, except that it can calibrate a raw cube when asked to:
+`--references`, `--references-of`, `--crop-samples` and `--band-averaging`, all
+four or none, or `--captures` alone, a folder of recorded captures to find the cube
+in (`docs/development/calibration.md`). The calibration is ours and provisional.
 
 ```powershell
 cd tools\processing
@@ -66,6 +70,7 @@ To run it with the stand-in, or against the real app:
 ```powershell
 .\scripts\development\run-separated-session.ps1
 .\scripts\development\run-separated-session.ps1 -Cube input\S-N-002-01\S-N-002-01\raw_data.hdr
+.\scripts\development\run-separated-session.ps1 -RawCapture input\S-N-005-01\S-N-005-01 -CropSamples 1301 -BandAveraging on
 .\scripts\development\run-separated-session.ps1 -RealApp -AppHost <app address>
 ```
 
@@ -324,6 +329,9 @@ LiveView relay. **In Slicer, set the LiveView port to 18957**, the relay's.
 
 - They compute only what IUMA's app sends: open the window first, then in the app use
   Load HS Cube and Send Capture. The app sends nothing on loading alone.
+- The app sends a raw cube. One of the captures in `input/` is recognised by its values
+  and calibrated with its own references, so UC1 and UC2 run on it (`SLIA-051`,
+  `docs/development/calibration.md`). Any other goes on raw, and they say why they do not run.
 - To work without the app, `-StandIn` runs the stand-in, which sends a recorded
   capture and a live view by itself. `-Cube <header>` does so with that capture.
 - With a session running, `.\uc2_start` adds its window to it and returns; the lines

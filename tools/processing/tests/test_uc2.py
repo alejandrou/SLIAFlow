@@ -121,11 +121,13 @@ class Uc2TestCase(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
-    def sendCube(self, values, captureId=None, workId=None, origin="simulated"):
+    def sendCube(self, values, captureId=None, workId=None, origin="simulated",
+                 calibrationDetail=None):
         captureId = captureId or uuid.uuid4().hex
         workId = workId or captureId
         cube = SimpleNamespace(dataOrigin=origin, wavelengths=(),
-                               simulationDetail="placeholder test fixture", senderCaptureId=None)
+                               simulationDetail="placeholder test fixture", senderCaptureId=None,
+                               calibrationDetail=calibrationDetail)
         self.sender.send(*(support.packedBand(values, band + 1, metadata=protocol.bandMetadata(
             cube, captureId, band, workId)) for band in range(values.shape[0])))
         return captureId, workId
@@ -205,6 +207,16 @@ class OneCubeTest(Uc2TestCase):
         self.assertEqual(image.metadata["SLIAFlow.SimulationDetail"], "placeholder test fixture")
         self.assertEqual(image.size, (4, 3, 1))
         numpy.testing.assert_array_equal(image.pixels, expectedMap(values))
+
+    def test_theMapSaysHowItsCubeWasCalibrated(self) -> None:
+        """SLIA-051 criterion 4: the distributor's calibration detail, unchanged, on the result."""
+        detail = "calibrated by the distributor, provisional: placeholder \u00e1"
+        client = self.connect(self.startUc2())
+        self.sendCube(cubeValues(1), calibrationDetail=detail)
+        client.waitFor(lambda c: self.maps(c), "the map")
+        (image,) = self.maps(client)
+        self.assertEqual(image.metadata["SLIAFlow.CalibrationDetail"], detail)
+        self.assertEqual(image.metadata["SLIAFlow.SimulationDetail"], "placeholder test fixture")
 
     def test_slicerReconnectingReplaysWithoutRunning(self) -> None:
         process = self.startUc2()
@@ -296,6 +308,14 @@ class WorkTest(Uc2TestCase):
         self.assertEqual([image.metadata[CAPTURE_ID] for image in maps], [firstId, secondId])
         numpy.testing.assert_array_equal(maps[0].pixels, expectedMap(first))
         numpy.testing.assert_array_equal(maps[1].pixels, expectedMap(second))
+
+    def test_aCubeLeftRawSaysWhyItWasNotCalibrated(self) -> None:
+        client = self.connect(self.startUc2())
+        detail = "not calibrated by the distributor: it is not a recorded capture"
+        self.sendCube(cubeValues(9, dtype=numpy.uint16), calibrationDetail=detail)
+        client.waitFor(lambda c: self.statuses(c, "failed"), "the refusal")
+        self.assertEqual(self.statuses(client, "failed")[0].metadata[REASON],
+                         f"The cube was {detail}.")
 
     def test_rawCubeIsRefusedAndTheNextRuns(self) -> None:
         process = self.startUc2()
